@@ -299,7 +299,7 @@ class DeviceLink:
             self.ser = serial.Serial(port, BAUDRATE, timeout=0.4, write_timeout=2.0)
         except Exception as exc:
             self.ser = None
-            raise DeviceError(f"A port nem nyitható meg ({port}): {exc}")
+            raise DeviceError(f"A port nem nyitható meg ({port}): {exc}") from exc
         # A TinyUSB CDC-nek kell egy pillanat, mire kész a kapcsolat.
         time.sleep(0.4)
         self.ser.reset_input_buffer()
@@ -369,13 +369,13 @@ class DeviceLink:
             self.ser.write((cmd + "\n").encode("ascii"))
             self.ser.flush()
         except Exception as exc:
-            raise self._lost("Írási hiba", exc)
+            raise self._lost("Írási hiba", exc) from exc
 
     def _readline(self):
         try:
             raw = self.ser.readline()
         except Exception as exc:
-            raise self._lost("Olvasási hiba", exc)
+            raise self._lost("Olvasási hiba", exc) from exc
         return raw.decode("ascii", errors="replace").strip()
 
     def command(self, cmd, timeout=2.0):
@@ -466,7 +466,7 @@ class DeviceLink:
                 raise DeviceError(
                     f"{exc}\n\nAz eszközre {done}/{total} beállítás ment ki, "
                     "tehát a kiosztás félig alkalmazott. Szüntesd meg a hiba "
-                    "okát, és küldd el újra.")
+                    "okát, és küldd el újra.") from exc
             done += 1
             if progress is not None:
                 progress(done, total)
@@ -530,7 +530,7 @@ class DeviceLink:
             raise DeviceError(
                 f"{exc}\n\nA mentés eredménye bizonytalan: az eszköz lehet, hogy "
                 "elmentette a kiosztást. Csatlakozz újra, olvasd be, és ha nem az "
-                "van rajta, amit vártál, küldd el és mentsd újra.")
+                "van rajta, amit vártál, küldd el és mentsd újra.") from exc
 
     def load_defaults(self):
         return self.command("DEFAULTS", timeout=3.0)
@@ -566,7 +566,7 @@ class ActionDialog(tk.Toplevel):
         self.consumer_var = tk.IntVar(
             value=action.code if action.type == ACT_CONSUMER else CONSUMER_KEYS[0][0])
         self.mod_vars = {}
-        for bit, name in MODIFIERS:
+        for bit, _name in MODIFIERS:
             self.mod_vars[bit] = tk.IntVar(
                 value=1 if (action.type == ACT_KEY and action.modifier & bit) else 0)
         self.repeat_var = tk.IntVar(value=1 if action.repeat & REPEAT_ENABLED else 0)

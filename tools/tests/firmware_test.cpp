@@ -2503,6 +2503,40 @@ int main() {
   }
   std::cout << "-- R81 ADC-kalibralas: csak indulaskor, es idokorlattal\n";
 
+  // R82) Teljes meretu (4-es) mentes korabbi verzioszammal ellentmondasos:
+  //      migralas nelkul a regi ismetles-jelentest hozna vissza -> elutasitva.
+  loadDefaultKeymap();
+  keymap.version = 3; keymap.crc = keymapCrc(keymap);
+  assert(writeFileAtomic("/keymap.bin", "/keymap.tmp", &keymap, sizeof(keymap)));
+  memset(&keymap, 0, sizeof(keymap));
+  if (loadKeymap()) {
+    std::cout << "HIBA R82: 4-es meretu, 3-as verzioju mentes elfogadva\n";
+    return 1;
+  }
+  loadDefaultKeymap(); g_fs.erase("/keymap.bin");
+  std::cout << "-- R82 4-es meretu mentes csak 4-es verzioval\n";
+
+  // R83) ASSIGN: kulonbozo cimtipusu, de azonos cimu eszkoz nem ugyanaz az
+  //      eszkoz (a slotOfConn is a tipust is nezi) -> nem torli a masik fiokot.
+  send("CLEARSLOT 0"); send("CLEARSLOT 1");
+  disconnectPeer(0); disconnectPeer(1);
+  connectPeer(0, 0xA0); connectPeer(1, 0xA0);
+  g_conns[1].addr.addr_type = 0;
+  expect(send("ASSIGN 0 0"), "OK", "R83 PC");
+  expect(send("ASSIGN 1 1"), "OK", "R83 telefon");
+  if (!keymap.peers[0].valid || !keymap.peers[1].valid) {
+    std::cout << "HIBA R83: eltero cimtipusu eszkoz torolte a masik fiokot\n";
+    return 1;
+  }
+  disconnectPeer(0); disconnectPeer(1);
+  send("CLEARSLOT 0"); send("CLEARSLOT 1");
+  std::cout << "-- R83 ASSIGN: a cimtipus is resze az azonositasnak\n";
+
+  // R84) Tab is elvalaszthatja a parancsot az argumentumoktol
+  expect(send("MODE\t1"), "OK MODE 1", "R84 tab elvalaszto");
+  expect(send("MODE 0"), "OK MODE 0", "R84 vissza");
+  std::cout << "-- R84 tab elvalaszto a parancs utan\n";
+
   std::cout << "\nMINDEN TESZT SIKERES\n";
   return 0;
 }

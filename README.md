@@ -225,7 +225,9 @@ A következő könyvtárak szükségesek a fordításhoz:
    ```
    https://files.seeedstudio.com/arduino/package_seeeduino_boards_index.json
    ```
-2. A **Board Manager**-ben telepítsd a **Seeed nRF52 mbed-enabled Boards** vagy **Seeed nRF52 Boards** csomagot
+2. A **Board Manager**-ben telepítsd a **Seeed nRF52 Boards** csomagot (ellenőrizve: 1.1.13).
+   ⚠️ A *Seeed nRF52 mbed-enabled Boards* csomag **nem jó**: abban nincs
+   Bluefruit, LittleFS és TinyUSB, a vázlat nem fordul le vele.
 3. Válaszd ki a **Seeed XIAO nRF52840** boardot
 
 ### Könyvtárak telepítése
@@ -326,7 +328,7 @@ lehet megnézni (részletek: [`tools/README.md`](tools/README.md#soros-protokoll
 ## ⚡ Energiagazdálkodás
 
 - **DC-DC konverter** engedélyezve az alacsony fogyasztásért
-- **Alacsony töltési áram** beállítva (pin 22 LOW)
+- **Töltési áram: 100 mA** (D22 / P0.13 LOW – a nagyobbik fokozat)
 - **Automatikus alvó mód** 900 másodperc (15 perc) inaktivitás után
 - Alvó mód előtt:
   - BLE kapcsolat bontása és advertising leállítása

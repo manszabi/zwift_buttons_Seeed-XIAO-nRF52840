@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # A teljes, hardver nélküli tesztkészlet (firmware stubok ellen, GUI, protokoll).
+  tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Függőségek
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++ python3-tk xvfb
+          python3 -m pip install --break-system-packages -r tools/requirements.txt
+
+      - name: Tesztek
+        run: PYTHON=/usr/bin/python3 tools/tests/run_all.sh
+
+  # Fordítás a VALÓDI Seeed nRF52 board csomaggal. A tesztek stubok ellen
+  # fordítanak; ez fogja meg, ha valami csak az eszköz fordítójával nem megy.
+  firmware:
+    runs-on: ubuntu-24.04
+    env:
+      BOARD_URL: https://files.seeedstudio.com/arduino/package_seeeduino_boards_index.json
+      FQBN: Seeeduino:nrf52:xiaonRF52840
+      SKETCH: zwift_buttons_Seeed_XIAO_nRF52840
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: arduino/setup-arduino-cli@v2
+
+      - name: Board csomag és könyvtárak
+        run: |
+          arduino-cli core update-index --additional-urls "$BOARD_URL"
+          arduino-cli core install Seeeduino:nrf52 --additional-urls "$BOARD_URL"
+          arduino-cli lib install OneButton TickTwo
+          # A board csomag ezzel csomagolja a feltölthető .zip-et.
+          python3 -m pip install --break-system-packages adafruit-nrfutil
+
+      - name: Fordítás
+        run: |
+          # Az arduino-cli a vázlat mappájának nevét a .ino nevével egyezőnek várja.
+          mkdir -p "build/$SKETCH"
+          cp "$SKETCH.ino" zwift_config.h "build/$SKETCH/"
+          arduino-cli compile -b "$FQBN" --warnings all --output-dir build/out "build/$SKETCH"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: build/out/*.zip
+          if-no-files-found: warn

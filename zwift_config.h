@@ -52,9 +52,6 @@
 // eszköz eldobja, ezért a beállításnál visszautasítjuk.
 #define ZW_CONSUMER_MAX_USAGE 0x03FF
 
-// A rövid és a dupla nyomás küldési hosszának felső határa (ms). Amíg egy ilyen
-// küldés tart, más parancs nem mehet ki, ezért nem érdemes tetszőlegesen
-// hosszúra engedni.
 // Hardveres watchdog: ha a főciklus ennyi ideig nem jelentkezik be, a chip
 // magától újraindul. A mentett üzemmód és kiosztás miatt az újraindulás
 // észrevétlen. Bőven a leghosszabb blokkoló művelet (flash-írás) fölött van.
@@ -94,6 +91,9 @@
 // gombot, amíg fel nem engedik.
 #define ZW_STUCK_BUTTON_MS 30000
 
+// A rövid és a dupla nyomás küldési hosszának felső határa (ms). Amíg egy ilyen
+// küldés tart, más parancs nem mehet ki, ezért nem érdemes tetszőlegesen
+// hosszúra engedni.
 #define ZW_MAX_HOLD_MS 5000
 // Ennél rövidebb küldésnek nincs értelme (a rendes rövid impulzus 100 ms), és a
 // konfiguráló program sem enged kisebbet – ha a firmware mégis elfogadná, a
