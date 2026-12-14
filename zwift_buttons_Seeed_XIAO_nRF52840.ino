@@ -530,8 +530,8 @@ void setup() {
   // felhúzásról a panelen a töltésjelző LED köre gondoskodik.
   pinMode(ZW_CHARGE_STATE_PIN, INPUT);
 
-  // Akkumulátor-mérés előkészítése. A VBAT_ENABLE végig LOW marad (lásd a
-  // readBatteryMillivolts() fölötti megjegyzést).
+  // Akkumulátor-mérés előkészítése. A VBAT_ENABLE végig LOW marad (lásd az
+  // „Akkumulátor-szint" szakasz fejmegjegyzését).
   pinMode(ZW_VBAT_ENABLE_PIN, OUTPUT);
   digitalWrite(ZW_VBAT_ENABLE_PIN, LOW);
   analogReference(AR_INTERNAL_3_0);
@@ -1065,7 +1065,7 @@ void loadDefaultKeymap() {
   // Ahol nincs ismétlés, ott az ismétlési idő önmagában nem jelent semmit — de
   // a SET parancs a 0-t úgyis 60-ra alakítja. Ha itt 0 maradna, a beolvasás →
   // visszaküldés kör csendben megváltoztatná az értéket, és a konfiguráló
-  // program adatfájlja sem egyezne az eszköz kiosztásával. Ezért itt is a
+  // program adatfájlja sem egyezne az eszköz kiosztásával. Ezért itt is
   // ugyanaz az alapérték.
   for (uint8_t m = 0; m < ZW_NUM_MODES; m++) {
     for (uint8_t b = 0; b < ZW_NUM_BUTTONS; b++) {
@@ -1091,7 +1091,7 @@ static void migrateKeymapV2toV3() {
     }
   }
   keymap.version = ZW_KEYMAP_VERSION;
-  Serial.println("keymap: regi (2-es) mentes atalakitva 3-as formatumra");
+  Serial.println("keymap: regi (2-es) mentes ismetlesei kulon leutesekre alakitva");
 }
 
 static uint32_t zwCrc32(const uint8_t* data, size_t len) {
@@ -1173,8 +1173,11 @@ bool loadKeymap() {
     Serial.println("keymap: hibas fajlmeret");
     return false;
   }
+  // A teljes méretű bejegyzés a 4-es formátumban jelent meg: ilyen méretű fájl
+  // korábbi verziószámmal ellentmondásos (és migrálás nélkül átvéve a régi
+  // ismétlés-jelentést hozná vissza), ezért csak a pontos verziót fogadjuk el.
   if (tmp.magic != ZW_KEYMAP_MAGIC
-      || tmp.version < ZW_KEYMAP_MIN_VERSION || tmp.version > ZW_KEYMAP_VERSION
+      || tmp.version != ZW_KEYMAP_VERSION
       || tmp.entrySize != sizeof(KeyAction)
       || tmp.modes != ZW_NUM_MODES || tmp.buttons != ZW_NUM_BUTTONS
       || tmp.events != ZW_NUM_EVENTS || tmp.slots != ZW_NUM_SLOTS) {
@@ -1269,7 +1272,7 @@ static uint8_t targetMaskOf(const KeyAction& a) {
 // függvényen megy át, és a lenyomás MINDIG felengedi az előzőt a saját
 // célpontjain, mielőtt átvenné a listát.
 //
-// Az alábbi három változót csak ezek a függvények (és a pruneLostTargets)
+// Az alábbi négy változót csak ezek a függvények (és a pruneLostTargets)
 // írhatják: pressedTargets, pressedTargetCount, hasKeyPressed,
 // hasConsumerKeyPressed.
 // ---------------------------------------------------------------------------
@@ -1291,7 +1294,7 @@ static bool hidSameAsHeld(bool consumer, uint8_t modifier, uint16_t code,
   if (!hidHolding()) return false;
   if (consumer != hasConsumerKeyPressed) return false;
   if (code != heldCode || modifier != heldModifier) return false;
-  if (n != pressedTargetCount) return false;
+  if (n != pressedTargetCount || n > ZW_MAX_CONNECTIONS) return false;
   for (uint8_t i = 0; i < n; i++) {
     if (targets[i] != pressedTargets[i]) return false;
   }
@@ -1430,8 +1433,6 @@ static bool sendConsumer(uint16_t usage, uint8_t mask) {
   return true;
 }
 
-// A lenyomás pontosan azokra a kapcsolatokra volt kiküldve, amiket a
-// pressedTargets tárol — a felengedést is ezekre kell elküldeni.
 // A bontott kapcsolatok kivétele a lenyomott célpontok közül. A főciklusból
 // hívjuk, hogy a megosztott állapotot csak egy task módosítsa. Ha egyetlen
 // célpont sem maradt, a lenyomás-állapotot is nullázzuk.
@@ -1574,9 +1575,6 @@ static bool isRepeating(const KeyAction& a) {
   return (a.repeat & ZW_REPEAT_ENABLED) && (a.type == ACT_KEY || a.type == ACT_CONSUMER);
 }
 
-// Folyamatban lévő ismétlés lezárása. Mindkét jelzőt beállítjuk, hogy a
-// főciklus a billentyűzet- és a média-billentyűt is felengedje: nyomva tartás
-// közben a kettő közül bármelyik lehetett az utolsó kiküldött esemény.
 // Ismétlés lezárása a gomb elengedésekor. A felengedést a főciklus küldi ki a
 // keyReleaseDelay letelte után; csak azt a fajtát jelöljük, amit az ismétlés
 // ténylegesen küldött, hogy ne menjen fölösleges felengedés a hostnak (és ne
@@ -1966,6 +1964,7 @@ static void cmdAssign(const char* args) {
   // Ugyanaz az eszköz ne kerüljön két fiókba egyszerre.
   for (uint8_t i = 0; i < ZW_NUM_SLOTS; i++) {
     if (i != s && keymap.peers[i].valid
+        && keymap.peers[i].addrType == peer.addr_type
         && memcmp(keymap.peers[i].addr, peer.addr, 6) == 0) {
       keymap.peers[i].valid = 0;
     }
@@ -2036,7 +2035,7 @@ static void cmdSet(const char* args) {
     return;
   }
   // A küldési hossz csak a rövid és a dupla nyomásnál értelmes: hosszú
-  // nyomásnál a gomb elengedése zárja le a küldést. Némán ható nélküli
+  // nyomásnál a gomb elengedése zárja le a küldést. Némán hatástalan
   // beállítás helyett inkább visszautasítjuk.
   if (hold && e == EV_LONG) {
     Serial.println("ERR VALUE");
@@ -2086,8 +2085,8 @@ static void processCommand(char* cmd) {
 
   // parancs és argumentumok szétválasztása
   char* args = cmd;
-  while (*args && *args != ' ') args++;
-  if (*args == ' ') {
+  while (*args && *args != ' ' && *args != '\t') args++;
+  if (*args) {
     *args = 0;
     args++;
   }

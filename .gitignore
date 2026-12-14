@@ -5,3 +5,6 @@ __pycache__/
 tools/tests/firmware_test
 tools/tests/bridge
 tools/tests/single_conn
+
+# A CI / helyi arduino-cli forditas kimenete
+build/
