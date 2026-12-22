@@ -123,5 +123,28 @@ except g.DeviceError as exc:
     check("bizonytalan" in str(exc),
           "a mentes eredmenye bizonytalankent jelenik meg, nem hibakent")
 
+print("\n[G] Hiba a kapcsolat felépítése közben")
+for stage in ("reset", "debug", "dimensions"):
+    class Handshake(Breaking):
+        def reset_input_buffer(self):
+            if stage == "reset":
+                raise OSError("USB reset")
+
+        def write(self, data):
+            if stage == "debug" and data.startswith(b"DBG"):
+                raise OSError("USB disconnected")
+            super().write(data)
+            if stage == "dimensions":
+                self.out[-1] = self.out[-1].replace("BUTTONS=5", "BUTTONS=4")
+
+    ser = Handshake("read")
+    g.serial = types.SimpleNamespace(Serial=lambda *a, **k: ser)
+    link = g.DeviceLink()
+    try:
+        link.open("FAKE")
+        check(False, stage + " hiba észrevétlen maradt")
+    except g.DeviceError:
+        check(not link.connected and not ser.is_open, stage + " után lezárult a port")
+
 print("\n" + ("HIBAK: %d" % len(fails) if fails else "MINDEN KAPCSOLAT-TESZT SIKERES"))
 sys.exit(1 if fails else 0)

@@ -6,7 +6,10 @@ TOOLS = Path(__file__).resolve().parent.parent
 REPO = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
 
-import subprocess, sys, types, os, json
+import json
+import random
+import subprocess
+import types
 tk = types.ModuleType("tkinter"); tk.TclError = Exception
 for n in ("Toplevel","Frame","Label","IntVar","Tk"): setattr(tk, n, object)
 sys.modules["tkinter"] = tk
@@ -172,6 +175,30 @@ check(after[2][0][2].target == TARGET_PC, 'gyari visszaallitas: G1 hosszu ujra c
 check(after[2][3][2].repeat == REPEAT_ENABLED | REPEAT_RELEASE, 'gyari visszaallitas: ujra kulon leutesek')
 check(after[0][1][0].label() == "Enter", "kiosztas visszaallt: " + after[0][1][0].label())
 check(after_t == [TARGET_PC, TARGET_PC, TARGET_ALL], "celpontok visszaalltak: %s" % after_t)
+# Mindkét oldal ugyanazokat a határértékeket fogadja el. Rögzített maggal
+# egy hiba a kiírt SET paranccsal és a teljes futtatással is reprodukálható.
+rng = random.Random(479)
+boundary_map = g.empty_keymap()
+for _ in range(2500):
+    e = rng.randrange(g.NUM_EVENTS)
+    action = g.Action(
+        rng.randrange(g.ACT_TYPE_COUNT), rng.choice([0, 255, 1, 16]),
+        rng.choice([0, 1, 255, 256, 1023, 1024, 65535, 65536, -1]),
+        rng.choice([0, 0, 0, 1, 3, 7, 2, 5]), rng.choice([0, 1, 60, 65535, 65536]),
+        rng.choice([0, 0, 1, 2, 3, 4]), rng.choice([0, 0, 0, 0, 49, 50, 500, 5000, 5001]))
+    boundary_map[0][0][e] = action
+    valid = not g.validate_config(boundary_map, g.default_targets())
+    cmd = (f"SET 0 0 {e} {action.type} {action.modifier} {action.code} "
+           f"{action.repeat} {action.repeat_ms} {action.target} {action.hold_ms}")
+    try:
+        link.command(cmd)
+        accepted = True
+    except g.DeviceRejected:
+        accepted = False
+    if accepted != valid:
+        raise AssertionError(f"{cmd} – Python={valid}, firmware={accepted}")
+    boundary_map[0][0][e] = g.Action()
+print("2500 határérték-kombináció egyezik")
 link.close()
 print("\n" + ("HIBAK: %d" % len(fails) if fails else "INTEGRACIOS TESZT SIKERES"))
 sys.exit(1 if fails else 0)

@@ -398,7 +398,8 @@ try:
     g.DEFAULTS_PATH = g.Path(bad_path)
     app2 = g.App(tk.Toplevel(root))
     root.update()
-    check(app2.keymap[0][0][0].label() == "Balra nyíl", "az ep resz betoltodott")
+    check(all(a.type == ACT_NONE for mode in app2.keymap for button in mode for a in button),
+          "hiányos alapértelmezésből egyetlen cella sem töltődött be")
     g.DEFAULTS_PATH = g.Path(os.path.join(tmpdir, "nincs_ilyen.json"))
     app3 = g.App(tk.Toplevel(root)); root.update()
     check(all(app3.keymap[m][b][e].type == 0
@@ -834,6 +835,62 @@ check(g._parse_keymap_file(json.load(open(path2, encoding="utf-8")), []) and Tru
 notes2 = []
 g._parse_keymap_file(json.load(open(path2, encoding="utf-8")), notes2)
 check(notes2 == [], "mai (5-os) fajlnal nincs figyelmeztetes")
+
+print("\n[51] Hibás mentés nem írhatja felül az aktuális kiosztást")
+from copy import deepcopy
+original = app.keymap
+g.filedialog.askopenfilename = lambda **k: bad_path
+for change in (
+    lambda d: d.update(version=6),
+    lambda d: d["modes"].pop(),
+    lambda d: d["modes"].__setitem__(0, None),
+    lambda d: d["modes"][0].update(target=0),
+    lambda d: d["modes"][0]["buttons"][0].pop("click"),
+    lambda d: d["modes"][0]["buttons"][0].update(click=[]),
+    lambda d: d["modes"][0]["buttons"][0]["click"].update(code=1.5),
+    lambda d: d["modes"][0]["buttons"][0]["click"].update(code=256),
+):
+    invalid = deepcopy(saved)
+    change(invalid)
+    with open(bad_path, "w", encoding="utf-8") as fh:
+        json.dump(invalid, fh)
+    errors = []
+    g.messagebox.showerror = lambda *a, **k: errors.append(a)
+    app.on_open_file()
+    check(len(errors) == 1 and app.keymap is original, "hibás fájl elutasítva")
+
+sent.clear()
+invalid_map = g.empty_keymap()
+invalid_map[2][4][EV_LONG] = g.Action(ACT_NONE, code=65536)
+try:
+    rl.write_config(invalid_map, g.default_targets())
+    check(False, "túl nagy kód elfogadva")
+except g.DeviceError:
+    check(not sent, "túl nagy kóddal a küldés el sem indult")
+
+print("\n[52] Mentési és felülírási hibák")
+from unittest.mock import patch
+destination = Path(path2)
+old_bytes = destination.read_bytes()
+app.dirty = True
+g.filedialog.asksaveasfilename = lambda **k: path2
+with patch.object(g.os, "fsync", side_effect=OSError("Nincs hely")):
+    app.on_save_file()
+check(destination.read_bytes() == old_bytes and app.dirty,
+      "írási hibánál megmarad a régi fájl és a módosításjelzés")
+g.messagebox.askokcancel = lambda *a, **k: False
+g.filedialog.askopenfilename = lambda **k: path2
+app.on_open_file()
+check(app.keymap is original and app.dirty, "a helyi szerkesztés megtartható")
+app.link = rl
+app.device_synced = False
+app.on_read_device()
+app.on_save_device()
+check(not sent and app.dirty, "eltérő kiosztásnál megszakítható a beolvasás és a mentés")
+app.on_write_device()
+check(app.device_synced and not app.dirty, "sikeres küldés után egyezik az eszköz")
+app.on_save_device()
+check(sent[-1] == "SAVE", "küldés után közvetlenül menthető a kiosztás")
 
 root.destroy()
 print("\n" + ("HIBAK: %d" % len(fails) if fails else "MINDEN GUI TESZT SIKERES"))
