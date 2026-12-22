@@ -40,10 +40,10 @@ jobs:
       - name: Board csomag és könyvtárak
         run: |
           arduino-cli core update-index --additional-urls "$BOARD_URL"
-          arduino-cli core install Seeeduino:nrf52 --additional-urls "$BOARD_URL"
-          arduino-cli lib install OneButton TickTwo
+          arduino-cli core install Seeeduino:nrf52@1.1.13 --additional-urls "$BOARD_URL"
+          arduino-cli lib install OneButton@2.6.2 TickTwo@4.4.0
           # A board csomag ezzel csomagolja a feltölthető .zip-et.
-          python3 -m pip install --break-system-packages adafruit-nrfutil
+          python3 -m pip install --break-system-packages adafruit-nrfutil==0.5.3.post16
 
       - name: Fordítás
         run: |
@@ -56,4 +56,4 @@ jobs:
         with:
           name: firmware
           path: build/out/*.zip
-          if-no-files-found: warn
+          if-no-files-found: error

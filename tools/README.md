@@ -78,6 +78,15 @@ A kiosztás **JSON fájlba** is menthető és onnan visszatölthető
 betölthetők – az átalakításról a program tájékoztat, lásd a
 *Formátum-verziók* fejezetet.
 
+A **Mentés az eszköz memóriájába** az eszközön éppen élő kiosztást és a BLE
+hozzárendeléseket menti. Ha a képernyőn más lehet a kiosztás, a program
+megerősítést kér. A fájlba mentés önmagában nem küldi át a módosításokat.
+
+A program a JSON-fájl cseréje előtt egy ideiglenes fájlba ír. Beolvasáskor
+mind a 45 cellát ellenőrzi. Hibás vagy hiányos fájl esetén megmarad az
+ablakban lévő kiosztás. A még el nem mentett szerkesztések felülírása
+megszakítható.
+
 ### Hol van a gyári kiosztás?
 
 **Két helyen, és a kettőnek egyeznie kell:**
@@ -133,7 +142,10 @@ szándékosan csak a szerkesztő ablakban jelennek meg. Az üzemmódváltás és
 
 Az eszköz USB soros porton (115200 baud), sor alapú ASCII protokollal
 konfigurálható. Terminálból (pl. Arduino Serial Monitor, `screen`, PuTTY) is
-használható – minden parancs `Enter`-rel zárul.
+használható. Sorvégnek LF vagy CRLF kell. A számok tízes számrendszerűek,
+az elválasztó szóköz vagy tabulátor. Hibás vagy felesleges argumentum
+esetén az eszköz elutasítja a parancsot. A beolvasáshoz a program mind a
+45 különböző `MAP` és a három különböző `TARGET` sort várja.
 
 | Parancs | Válasz | Leírás |
 |---------|--------|--------|
@@ -184,14 +196,14 @@ IDE soros monitorából:
 | `MV` | a mért akkumulátor-feszültség mV-ban (az 1 MΩ / 510 kΩ osztóval visszaszámolva). Egy ép LiPo 3000…4200 mV között van |
 | `PCT` | a töltöttségi görbe szerinti százalék – ezt küldjük a hostnak |
 | `BAS` | elindult-e a BLE akkumulátor-szolgáltatás. **`0` esetén a szolgáltatás létre sem jött**, a host jogosan nem mutat semmit |
-| `SENT` | amit utoljára ki is értesítettünk (`-1` = még semmit) |
+| `SENT` | a legutóbbi százalék, amelyet legalább egy kapcsolatnál a BLE könyvtár elfogadott küldésre (`-1` = még egyet sem) |
 | `CONN` | hány élő BLE kapcsolat van |
 | `CHG` | tölt-e éppen (`1` = igen). Töltés közben a mért feszültség a valódi töltöttségnél magasabb, mert a töltő a végfeszültségen tartja a cellát |
 | `CAL` | sikerült-e az ADC eltolás-kalibrálása induláskor (`0` = időtúllépés volt). `0` esetén az eszköz működik tovább, csak néhány LSB-vel pontatlanabbul mér |
 
-Ha a `BAT` értelmes `MV`/`PCT` értéket ad és `BAS=1`, akkor a firmware oldalán
-minden rendben van, és a host mutatja a régi, elmentett szolgáltatás-listát –
-lásd [„Ha nem látszik a töltöttség"](../README.md#ha-nem-látszik-a-töltöttség).
+A `BAS=1` az akkumulátor-szolgáltatás elindulását jelzi. A `SENT` értékből
+nem derül ki, hogy mindkét fogadó megjelenítette-e az adatot. Ellenőrizd a
+kapcsolatot és a [gyorsítótárazott szolgáltatáslistát](../README.md#ha-nem-látszik-a-töltöttség).
 
 **A mérés hitelesítése:** húzd le a töltőt (`CHG=0` legyen), mérd meg
 multiméterrel az akkumulátor feszültségét, és hasonlítsd össze a `MV` mezővel.
@@ -202,8 +214,9 @@ ADC mintavételi idejét kell megnézni (lásd a főoldali
 ### Ha mentés közben megszakad az áram
 
 A **Mentés az eszköz memóriájába** nem írja felül közvetlenül a meglévő
-konfigurációt. A firmware előbb egy **ideiglenes fájlba** ír, és csak hibátlan
-kiírás után cseréli le a régit egy **átnevezéssel** – a littlefs átnevezése
+konfigurációt. A firmware előbb egy **ideiglenes fájlba** ír. Lezárás után
+visszaolvassa, ellenőrzi a méretet és minden bájtot. Csak egyezéskor
+cseréli le a régit **átnevezéssel**. A littlefs átnevezése
 áramszünet-biztos (a fájlrendszer a bekapcsoláskor felismeri és befejezi vagy
 visszavonja a félbemaradt műveletet).
 
@@ -225,7 +238,10 @@ Két további védelem:
   írja felül, tehát nem tesz kárt.
 - Ha maga a fájlrendszer sérül meg annyira, hogy nem csatolható, az
   `InternalFS.begin()` **automatikusan formáz** – az eszköz ilyenkor gyári
-  kiosztással és Normál üzemmódban indul, de működőképes marad.
+  kiosztással és Normál üzemmódban indul, ha a formázás sikeres.
+  Ha az újracsatolás is sikertelen, az USB-s diagnosztika tovább működik,
+  a firmware letiltja a fájlműveleteket és a BLE indítását. A Bluefruit a
+  párosítási adatokat is ezen a fájlrendszeren tárolja.
 
 Ugyanez a mechanizmus védi az **üzemmód** mentését is.
 
@@ -285,8 +301,8 @@ utasítja: ott a küldést a gomb elengedése zárja le (lásd a következő fej
 
 ## Ismétlés nyomva tartáskor
 
-A hosszú nyomás **működése változatlan**: amíg a gombot nyomva tartod, az eszköz
-ismétel. Az ismétlés itt is kétféleképp működhet:
+Ismétlés nélkül a hosszú nyomás felismerésekor a parancs egyszer fut le.
+Bekapcsolt ismétlésnél a küldés a gomb elengedéséig tart.
 
 | Mód | `rep` | Mit lát a számítógép |
 |-----|-------|----------------------|
@@ -304,8 +320,8 @@ A különbség oka, hogy a HID billentyűzet-jelentés a billentyű **állapotá
 lenyomva tartottnak látja a billentyűt — ilyenkor hiába állítasz be pl. 2000
 ms-ot, a billentyű „beragadtnak" tűnik, és a gép a saját ütemében ismétel.
 
-Ezért a gyári kiosztásban mind a négy ismétlődő művelet (a le nyíl és a
-hangerő gombok) **külön leütésekként** megy ki. A szerkesztő ablakban a
+Ezért a gyári kiosztásban mind az öt ismétlődő művelet (a két le nyíl, az
+Alt+Tab és a két hangerőgomb) **külön leütésekként** megy ki. A szerkesztő ablakban a
 *„Külön leütésekként"* pipával váltható.
 
 ### Alt+Tab: miért kell a módosítót nyomva tartani
@@ -410,7 +426,7 @@ esemény ugyanabba a körbe esik, az **alacsonyabb sorszámú gomb nyer**:
 | Két **rövid** nyomás egy körben | Az alacsonyabb sorszámú gomb parancsa megy ki, a másik **elmarad**. Kb. 100 ms elteltével (a felengedés után) a következő gombnyomás már működik. |
 | Két **hosszú** nyomás egyszerre | A **később induló** veszi át az ismétlést; a korábbi tisztán lezárul (a billentyűje felengedődik), és a gomb elengedése sem hagy maga után semmit. Ha újra akarod, engedd el és nyomd meg megint. |
 | Rövid nyomás, majd rögtön egy hosszú | A hosszú nyomás átveszi: az előző lenyomás **felengedődik a saját célpontján**, csak utána indul az ismétlés. |
-| **Üzemmódváltás** bármi mással egyszerre | Az üzemmódváltás **mindig lefut** – nem küld semmit BLE-n, ezért nem torlódhat semmivel. Ez egyben a biztos kiút is, ha épp egy hosszú küldés zajlik. |
+| **Üzemmódváltás** | Az egyszeri és az ismétlődő hosszú nyomás mellett is működik. Időzített küldés közben az első felismert gombesemény csak megszakítja a küldést. A váltáshoz ilyenkor ismételd meg a dupla kattintást. |
 
 Ez szándékos: egy elmaradt gombnyomás bosszantó, egy beragadt billentyű viszont
 sokkal rosszabb. A firmware ezért inkább kihagy egy parancsot, mint hogy két
@@ -494,7 +510,7 @@ különbözik:
 | | Mit csinál | Kapcsolathoz kötött? |
 |---|---|---|
 | **Helyi érték** (minden mérésnél) | a GATT adatbázisba írja a százalékot; ezt olvassa ki a host, amikor csatlakozik vagy rákérdez | **nem** – a SoftDevice hívása kapcsolat nélküli, ezért két eszköznél is ugyanazt olvassa mindkettő, és megszakadó kapcsolat sem érinti |
-| **Értesítés** (csak ha változott a százalék) | megkeresi az élő kapcsolatokat, és mindegyiknek külön kiküldi | **igen** – ezért kapcsolatonként megy ki |
+| **Értesítés** | megkeresi az élő kapcsolatokat, és mindegyiknek külön kiküldi | **igen** – ezért kapcsolatonként megy ki |
 
 Az értesítés azért kapcsolatonkénti, mert a könyvtár paraméter nélküli
 változata **csak egyetlen** kapcsolatnak küldene: a legutóbb felépültnek. Sőt,
@@ -503,11 +519,10 @@ ha az a kapcsolat megszakad, a könyvtár akkor is „nincs kapcsolat" állapotr
 kapna. A firmware ezért ugyanúgy végigmegy az élő kapcsolatokon, ahogy a
 billentyű-parancsoknál.
 
-Két apróság, ami a rádiót védi: értesítés csak akkor megy ki, ha a százalék
-tényleg **megváltozott**, és akkor sem, ha épp egy parancs van a levegőben
-(billentyű lenyomva, ismétlés vagy időzített küldés fut) – ilyenkor a következő
-mérés viszi ki. Egy megszakadt kapcsolat itt sem okoz gondot: a könyvtár a már
-nem élő kapcsolatra egyszerűen nem küld semmit.
+A firmware kapcsolatonként megjegyzi az utoljára sikeresen küldött értéket.
+Új kapcsolatkor, változáskor és korábbi küldési hiba után értesít.
+A gombparancs elsőbbséget kap. Ha az egyik hostnál kimarad az értesítés,
+a következő méréskor csak az kapja meg újra, akinél szükséges.
 
 **LED.** Az üzemmódot jelző LED **2 másodpercre villan fel** bekapcsoláskor és
 minden üzemmódváltáskor, utána elalszik. Folyamatosan égve ez fogyasztaná a
@@ -552,7 +567,8 @@ Ezért a firmware maga ellenőrzi a küldést:
 
 | Mi veszik el | Mi történik |
 |--------------|-------------|
-| A **lenyomás** | Az eszköz nem jegyzi fel célpontnak – így később nem küld felengedést egy le sem nyomott billentyűre. A parancs egyszerűen elmarad. |
+| Az **első lenyomás** | Csak azok a célpontok kerülnek a felengedési listára, amelyeknél a BLE könyvtár elfogadta a lenyomást. |
+| **Ismétlés** nyomva tartás közben | A korábbi lenyomás továbbra is érvényes. Mindkét eredeti célpont kap felengedést akkor is, ha az ismétlés csak az egyiknél sikerült. |
 | A **felengedés** | **Újrapróbálja** minden főciklus-körben, amíg sikerül. Ez a fontos irány: egy elveszett felengedés a számítógépnél beragadt billentyű lenne. |
 | Tartós küldési hiba | Kb. 20 próbálkozás után feladja és tiszta állapotba áll, hogy egy néma kapcsolat ne bénítsa meg az eszközt (a bontást a kapcsolatfigyelés amúgy is észreveszi). |
 
