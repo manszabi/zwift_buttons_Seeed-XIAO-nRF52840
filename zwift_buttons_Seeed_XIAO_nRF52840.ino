@@ -33,11 +33,15 @@ static void startBurst(const KeyAction& a);
 static void hidReleaseAll();
 static bool hidHolding();
 static void cancelBurst();
+static void abortRepeat();
+static void setupBle();
 
 BLEDis bledis;
 BLEHidAdafruit blehid;
 // Akkumulátor-szint szolgáltatás: a telefon és a Windows is meg tudja mutatni.
 BLEBas blebas;
+static bool fsStarted = false;
+static bool bleStarted = false;
 
 // ---------------------------------------------------------------------------
 // Hardveres watchdog
@@ -119,8 +123,6 @@ static uint8_t pressedTargetCount = 0;
 
 // Nyomva tartás közbeni ismétlés állapota
 static int8_t repeatButton = -1;       // melyik gomb ismétel éppen (-1 = egyik sem)
-static bool repeatDue = false;         // az első ismétlés azonnal menjen ki
-static bool repeatSentConsumer = false;  // az ismétlés média billentyűt küldött-e
 static unsigned long lastRepeatMillis = 0;
 
 // Időzített küldés (rövid / dupla nyomás). A hosszú nyomásnál a gomb
@@ -328,39 +330,40 @@ static uint8_t batteryPercent(uint16_t mv) {
 static uint8_t lastBatteryPercent = 0xFF;
 // Amit a GATT adatbázisban tartunk. Ezt olvassa ki a host csatlakozáskor, és
 // ezt toljuk ki egy frissen csatlakozott eszköznek is.
-static uint8_t currentBatteryPercent = 0;
+static uint8_t currentBatteryPercent = 0xFF;  // még nincs érvényes mérés
+
+// Az első értesítés késleltetett. A sikertelen küldést a következő
+// mérésnél csak az érintett kapcsolaton kell megismételni.
+static bool batteryAnnounce[ZW_MAX_CONNECTIONS];
+static unsigned long batteryAnnounceDue[ZW_MAX_CONNECTIONS];
+static uint8_t batterySent[ZW_MAX_CONNECTIONS];
+
+static void notifyBattery(uint8_t slot) {
+  const uint16_t h = connHandles[slot];
+  if (h == BLE_CONN_HANDLE_INVALID || !Bluefruit.connected(h)) return;
+  if (blebas.notify(h, currentBatteryPercent)) {
+    lastBatteryPercent = currentBatteryPercent;
+    batterySent[slot] = currentBatteryPercent;
+    batteryAnnounce[slot] = false;
+  }
+}
 
 static void updateBattery(bool force) {
+  if (!basStarted) return;
   unsigned long now = millis();
   if (!force && (now - lastBatteryMillis) < ZW_BATTERY_UPDATE_MS) return;
   lastBatteryMillis = now;
-  uint8_t pct = batteryPercent(readBatteryMillivolts());
+  const uint8_t pct = batteryPercent(readBatteryMillivolts());
+  if (!blebas.write(pct)) return;
+  const bool changed = pct != currentBatteryPercent;
   currentBatteryPercent = pct;
 
-  // A helyi attribútum-érték frissítése. A BLEBas::write() a
-  // sd_ble_gatts_value_set()-et hívja BLE_CONN_HANDLE_INVALID-dal, tehát a GATT
-  // adatbázisba ír: kapcsolatfüggetlen. Ezért két csatlakozott eszköznél is
-  // ugyanazt az értéket olvassa ki mindkettő, a kapcsolat megszakadása pedig
-  // nem érinti — nincs mit "elveszíteni", nincs mit újrapróbálni.
-  blebas.write(pct);
-
-  if (pct == lastBatteryPercent) return;
-
-  // Az értesítés viszont már kapcsolatonkénti. A paraméter nélküli
-  // BLEBas::notify() a Bluefruit.connHandle()-t használná, ami CSAK EGY
-  // kapcsolatot jelent (az utoljára felépültet), sőt annak bontásakor akkor is
-  // érvénytelenre áll, ha a másik kapcsolat még él — két eszköznél tehát a
-  // rossz helyre vagy sehová sem menne. Ezért kézzel megyünk végig az élő
-  // kapcsolatokon, ugyanúgy, ahogy a HID jelentéseknél.
-  //
-  // Amíg egy parancs a levegőben van, kihagyjuk: az értesítés ugyanabból a
-  // kapcsolatonkénti HVN pufferből menne, mint a billentyű-jelentés, és nem ez
-  // a fontosabb. Egy perc múlva úgyis újra próbáljuk.
-  if (hasKeyPressed || hasConsumerKeyPressed || burstActive || duringLongpress) return;
-
-  lastBatteryPercent = pct;
+  // A HID jelentések ugyanazt a küldési puffert használják, elsőbbségük van.
+  if (hidHolding() || burstActive || duringLongpress) return;
   for (uint8_t i = 0; i < ZW_MAX_CONNECTIONS; i++) {
-    if (connHandles[i] != BLE_CONN_HANDLE_INVALID) blebas.notify(connHandles[i], pct);
+    if (batterySent[i] == pct) continue;
+    if (batteryAnnounce[i] && !changed && !force) continue;
+    notifyBattery(i);
   }
 }
 
@@ -392,12 +395,10 @@ static void updateBattery(bool force) {
 // van még hátra, és mikor esedékes a következő.
 static uint8_t gattChangedTries[ZW_MAX_CONNECTIONS];
 static unsigned long gattChangedDue[ZW_MAX_CONNECTIONS];
-// Ugyanígy: kell-e még kitolni az aktuális töltöttséget az új kapcsolatnak.
-static bool batteryAnnounce[ZW_MAX_CONNECTIONS];
-static unsigned long batteryAnnounceDue[ZW_MAX_CONNECTIONS];
 
 static void clearConnTasks(uint8_t slot) {
   gattChangedTries[slot] = 0;
+  batterySent[slot] = 0xFF;
   batteryAnnounce[slot] = false;
 }
 
@@ -463,6 +464,7 @@ static void updateGattChanged() {
 // Egy frissen csatlakozott eszköznek egyszer kitoljuk az aktuális töltöttséget,
 // hogy ne kelljen megvárnia a következő percenkénti frissítést.
 static void updateBatteryAnnounce() {
+  if (!basStarted || currentBatteryPercent == 0xFF) return;
   for (uint8_t i = 0; i < ZW_MAX_CONNECTIONS; i++) {
     if (!batteryAnnounce[i]) continue;
 
@@ -478,7 +480,7 @@ static void updateBatteryAnnounce() {
     if (hasKeyPressed || hasConsumerKeyPressed || burstActive || duringLongpress) continue;
 
     batteryAnnounce[i] = false;
-    blebas.notify(h, currentBatteryPercent);
+    notifyBattery(i);
   }
 }
 
@@ -495,9 +497,9 @@ void setup() {
 
   Serial.println("Reboot.");
 
-  InternalFS.begin();
-
-  jelenlegiUzemmod = readStoredMode();
+  fsStarted = InternalFS.begin();
+  if (!fsStarted) Serial.println("HIBA: a belso fajlrendszer nem erheto el");
+  jelenlegiUzemmod = fsStarted ? readStoredMode() : normalUzemmod;
 
   // Gomb-kiosztás betöltése a flash-ből (ha nincs vagy sérült: gyári alapértelmezés)
   if (!loadKeymap()) {
@@ -594,18 +596,35 @@ void setup() {
     clearConnTasks(i);
   }
 
+  setupBle();
+  // A hardveres watchdogot utoljára indítjuk: az indulás hosszabb műveletei
+  // (fájlrendszer, BLE) így nem futhatnak bele.
+  hwWatchdogBegin();
+}
+
+static void setupBle() {
+  basStarted = false;
+  currentBatteryPercent = lastBatteryPercent = 0xFF;
+  bleStarted = false;
+  // A Bluefruit a párosítási adatokat is az InternalFS-en tárolja.
+  if (!fsStarted) return;
   Bluefruit.configPrphConn(92, BLE_GAP_EVENT_LENGTH_MIN, 16, 16);
   // Két kapcsolat több SoftDevice-RAM-ot igényel; ha nem fér el, ezt tudni kell.
   if (!Bluefruit.begin(ZW_MAX_CONNECTIONS, 0)) {
     Serial.println("HIBA: a BLE stack nem indult el (keves a RAM?)");
+    return;
   }
+  bleStarted = true;
   Bluefruit.setTxPower(4);
   Bluefruit.autoConnLed(false);
   Bluefruit.setName("SEEED_ZWIFT");
   bledis.setManufacturer("Manszabi");
   bledis.setModel("ZWIFT_button");
   bledis.begin();
-  blehid.begin();
+  if (blehid.begin() != 0) {
+    Serial.println("HIBA: a HID szolgaltatas nem indult el");
+    return;
+  }
   // A visszatérési értéket meg KELL nézni: ha a GATT attribútum-tábla betelne,
   // a szolgáltatás csendben létre sem jönne, és a hoston ez pontosan úgy néz
   // ki, mintha nem küldenénk töltöttséget.
@@ -620,10 +639,6 @@ void setup() {
   Bluefruit.Periph.setConnectCallback(connect_callback);
   Bluefruit.Periph.setDisconnectCallback(disconnect_callback);
   startAdv();
-
-  // A hardveres watchdogot utoljára indítjuk: az indulás hosszabb műveletei
-  // (fájlrendszer, BLE) így nem futhatnak bele.
-  hwWatchdogBegin();
 }
 
 void loop() {
@@ -643,7 +658,7 @@ void loop() {
     keyPressMillis = millis();
   }
 
-  if (Bluefruit.connected()) {
+  if (bleStarted && Bluefruit.connected()) {
     unsigned long currentMillis = millis();
 
     if (!duringLongpress && keyPressMillis > 0 && (currentMillis - keyPressMillis >= keyReleaseDelay)) {
@@ -677,7 +692,7 @@ void loop() {
 
 
 uint8_t checkForSoftDevice() {
-  uint8_t check;
+  uint8_t check = 0;
   sd_softdevice_is_enabled(&check);
   return check;
 }
@@ -767,11 +782,29 @@ void disconnect_callback(uint16_t conn_handle, uint8_t reason) {
   // loop()-ban veszi észre, hogy egy célpont eltűnt.
 }
 
+// A Seeed LittleFS File::close() nem adja vissza a végső szinkronizálás
+// hibáját. A lezárt fájlt kis darabokban olvassuk vissza az átnevezés előtt.
+static bool fileMatches(const char* path, const uint8_t* data, size_t len) {
+  Adafruit_LittleFS_Namespace::File f(InternalFS);
+  if (!f.open(path, FILE_O_READ)) return false;
+  bool ok = f.size() == len;
+  uint8_t buffer[64];
+  while (ok && len) {
+    const uint16_t chunk = len < sizeof(buffer) ? len : sizeof(buffer);
+    ok = f.read(buffer, chunk) == chunk && memcmp(buffer, data, chunk) == 0;
+    len -= chunk;
+    data += chunk;
+  }
+  f.close();
+  return ok;
+}
+
 // Biztonságos fájlírás: előbb ideiglenes fájlba írunk, és csak hibátlan kiírás
 // után cseréljük le a meglévőt egy atomikus átnevezéssel. Így egy félbemaradt
 // mentés nem teszi tönkre a korábbi tartalmat.
 bool writeFileAtomic(const char* path, const char* tmpPath,
                      const void* data, size_t len) {
+  if (!fsStarted) return false;
   const int maxRetries = 3;
   for (int attempt = 1; attempt <= maxRetries; attempt++) {
     InternalFS.remove(tmpPath);
@@ -780,14 +813,13 @@ bool writeFileAtomic(const char* path, const char* tmpPath,
       // A FILE_O_WRITE nem csonkol és a fájl végére pozicionál, ezért egy
       // esetleg ottmaradt régi ideiglenes fájlhoz hozzáfűzne. A seek(0) és a
       // záró truncate() garantálja, hogy pontosan len bájt legyen benne.
-      f.seek(0);
-      size_t written = f.write((const uint8_t*)data, len);
-      if (written == len) f.truncate(len);
+      const uint8_t* bytes = static_cast<const uint8_t*>(data);
+      const bool written = f.seek(0) && f.write(bytes, len) == len && f.truncate(len);
       f.close();
       // A littlefs rename felülírja a célt, ha az létezik. Szándékosan NEM
       // töröljük előbb a régi fájlt: ha a törlés után az átnevezés is elbukna,
       // egyszerre veszítenénk el a régit és az újat is.
-      if (written == len && InternalFS.rename(tmpPath, path)) return true;
+      if (written && fileMatches(tmpPath, bytes, len) && InternalFS.rename(tmpPath, path)) return true;
     }
     delay(50);
   }
@@ -811,7 +843,7 @@ uzemmod readStoredMode() {
   char buffer[32] = { 0 };
   int readlen = f.read(buffer, sizeof(buffer) - 1);
   f.close();
-  if (readlen < 0) readlen = 0;
+  if (readlen < 0 || memchr(buffer, 0, readlen)) return normalUzemmod;
   buffer[readlen] = 0;
 
   if (strcmp(buffer, CONTENTNormal) == 0) return normalUzemmod;
@@ -838,8 +870,8 @@ void ble_sleep(void) {
 }
 
 void fct_powerdown() {
-  ble_sleep();
-  InternalFS.end();
+  if (bleStarted) ble_sleep();
+  if (fsStarted) InternalFS.end();
   for (int i = 0; i < numOfLeds; i++) {
     digitalWrite(ledPin[i], HIGH);
   }
@@ -1137,19 +1169,19 @@ static void migrateKeymapV3(const KeymapConfigV3& old) {
 
 // Betöltés a belső fájlrendszerből. false = nincs vagy érvénytelen.
 bool loadKeymap() {
+  if (!fsStarted) return false;
   Adafruit_LittleFS_Namespace::File f(InternalFS);
   if (!f.open(KEYMAPFILE, FILE_O_READ)) {
     return false;
   }
-  // A nagyobbik szerkezettel olvasunk: a régi mentés ennek az elejére kerül,
-  // így nem kell két külön puffert a veremben tartani.
-  KeymapConfig tmp;
-  uint32_t readlen = f.read((uint8_t*)&tmp, sizeof(tmp));
-  f.close();
-
-  // Régi, 3-as (vagy korábbi) formátumú mentés: kisebb fájl, kisebb bejegyzések.
-  if (readlen == sizeof(KeymapConfigV3)) {
-    const KeymapConfigV3& old = *(const KeymapConfigV3*)&tmp;
+  // Külön típusba olvasunk, így a régi formátumhoz sem kell más típusú
+  // objektumon át hozzáférni a bájtokhoz.
+  const uint32_t size = f.size();
+  if (size == sizeof(KeymapConfigV3)) {
+    KeymapConfigV3 old;
+    const int readlen = f.read(&old, sizeof(old));
+    f.close();
+    if (readlen != (int)sizeof(old)) return false;
     if (old.magic != ZW_KEYMAP_MAGIC
         || old.version < ZW_KEYMAP_MIN_VERSION || old.version > 3
         || old.entrySize != sizeof(KeyActionV3)
@@ -1169,7 +1201,10 @@ bool loadKeymap() {
     return true;
   }
 
-  if (readlen != sizeof(tmp)) {
+  KeymapConfig tmp;
+  const bool complete = size == sizeof(tmp) && f.read(&tmp, sizeof(tmp)) == (int)sizeof(tmp);
+  f.close();
+  if (!complete) {
     Serial.println("keymap: hibas fajlmeret");
     return false;
   }
@@ -1337,18 +1372,14 @@ static bool hidSendRelease(uint8_t keepModifier) {
 // nyilvántartása megmarad, mert a gomb elengedésekor még jön egy záró
 // felengedés (biztonsági háló elveszett értesítésre). Hold-mód esetén csak
 // maga a billentyű megy fel, a módosító nyomva marad.
-static void hidTapRelease(uint8_t keepModifier) {
-  hidSendRelease(keepModifier);
-  hasKeyPressed = false;
+static bool hidTapRelease(uint8_t keepModifier) {
+  if (!hidSendRelease(keepModifier)) return false;
+  // Az Alt továbbra is a saját célpontjain van lenyomva. Átvételkor
+  // vagy megszakításkor azokon is teljes felengedésnek kell kimennie.
+  hasKeyPressed = keepModifier != 0;
   hasConsumerKeyPressed = false;
-}
-
-// A záró felengedés előjegyzése: a főciklus a keyReleaseDelay letelte után
-// küldi ki. Akkor is kell, ha közben már volt felengedés.
-static void hidMarkHeld(bool consumer) {
-  if (pressedTargetCount == 0) return;
-  hasKeyPressed = !consumer;
-  hasConsumerKeyPressed = consumer;
+  releaseRetries = 0;
+  return true;
 }
 
 // Felengedés és felejtés: a nyilvántartás csak akkor ürül, ha a felengedés
@@ -1382,7 +1413,8 @@ static bool hidPress(bool consumer, uint8_t modifier, uint16_t code, uint8_t mas
   // célpontjain — különben a lista felülíródna, és a régi célponton
   // felengedetlen maradna a billentyű. Ugyanannak az ismétlése viszont nem
   // felengedés, hanem folytatás.
-  if (!hidSameAsHeld(consumer, modifier, code, targets, n) && hidHolding()) {
+  const bool continuing = hidSameAsHeld(consumer, modifier, code, targets, n);
+  if (!continuing && hidHolding()) {
     hidReleaseAll();
     // Ha a felengedés nem ment ki, most nem küldünk újat: előbb a régit kell
     // rendbe tenni, különben pont az a beragadt billentyű keletkezne.
@@ -1401,11 +1433,16 @@ static bool hidPress(bool consumer, uint8_t modifier, uint16_t code, uint8_t mas
                               HID_KEY_NONE, HID_KEY_NONE, HID_KEY_NONE };
       ok = blehid.keyboardReport(targets[i], modifier, keycodes);
     }
-    if (ok) pressedTargets[sent++] = targets[i];
+    // Ismétléskor a korábbi lenyomás akkor is érvényes, ha most csak
+    // a másik host fogadott jelentést. A régi lista ilyenkor teljes.
+    if (ok) {
+      if (!continuing) pressedTargets[sent] = targets[i];
+      sent++;
+    }
   }
   if (sent == 0) return false;
 
-  pressedTargetCount = sent;
+  if (!continuing) pressedTargetCount = sent;
   hasKeyPressed = !consumer;
   hasConsumerKeyPressed = consumer;
   heldCode = code;
@@ -1451,10 +1488,10 @@ void pruneLostTargets() {
     hasConsumerKeyPressed = false;
     duringLongpress = false;
     repeatButton = -1;
-    repeatDue = false;
     // A lenyomat is nullázandó: különben a következő ismétlés az ITT megszakadt
     // művelettel hasonlítaná össze magát, és rögtön le is állna.
     repeatType = ACT_NONE;
+    releaseRetries = 0;
     keyPressMillis = 0;
   }
 }
@@ -1462,8 +1499,11 @@ void pruneLostTargets() {
 // Az ismétlés leütés-impulzusának lezárása. Ha van nyomva tartandó módosító,
 // csak magát a billentyűt engedjük fel (Alt+Tab), egyébként teljeset küldünk.
 static void endRepeatTap() {
-  repeatTapPending = false;
-  hidTapRelease(repeatTapModifier);
+  if (hidTapRelease(repeatTapModifier)) {
+    repeatTapPending = false;
+  } else if (++releaseRetries >= releaseMaxRetries) {
+    abortRepeat();
+  }
 }
 
 // A főciklusból hívjuk, hogy az impulzus a gomb-tickektől függetlenül záruljon.
@@ -1517,23 +1557,25 @@ static void fireAction(uint8_t btn, uint8_t evt) {
 
 // Nyomva tartás közbeni ismétlés: a billentyű nyomva marad, a felengedést
 // a longPressStop bízza a főciklusra.
-static void sendRepeat(const KeyAction& a) {
-  if (a.type != ACT_KEY && a.type != ACT_CONSUMER) return;
+static bool sendRepeat(const KeyAction& a) {
+  if (a.type != ACT_KEY && a.type != ACT_CONSUMER) return false;
 
   // Egy még függő leütés-impulzust itt zárunk le, nem bízzuk a főciklusra: ha
   // egy kör hosszabbra nyúlik az ismétlési időnél, a következő ismétlés
   // előbb érkezne, mint a felengedés — és az impulzus felülíródva elveszne.
   // A host ilyenkor végig lenyomva látná a billentyűt (beragadt billentyű).
-  if (repeatTapPending) endRepeatTap();
+  if (repeatTapPending) {
+    endRepeatTap();
+    if (repeatTapPending || repeatButton < 0) return false;
+  }
 
   // Egyszer számoljuk ki: menet közben változhat az üzemmód, és a két
   // felhasználás akkor sem térhet el egymástól.
   const uint8_t mask = targetMaskOf(a);
   // A hidPress() felengedi az esetleg még függő korábbi lenyomást a saját
   // célpontjain, mielőtt átvenné a listát.
-  if (!hidPress(a.type == ACT_CONSUMER, a.modifier, a.code, mask)) return;
+  if (!hidPress(a.type == ACT_CONSUMER, a.modifier, a.code, mask)) return false;
 
-  repeatSentConsumer = (a.type == ACT_CONSUMER);
   repeatType = a.type;
   repeatCode = a.code;
   repeatModifier = a.modifier;
@@ -1557,6 +1599,7 @@ static void sendRepeat(const KeyAction& a) {
   // főciklus automatikus felengedését a duringLongpress tiltja addig, amíg az
   // ismétlés tart.
   duringLongpress = true;
+  return true;
 }
 
 // Két küldés közti idő. Külön leütéseknél a leütés-impulzusnak is be kell
@@ -1580,22 +1623,29 @@ static bool isRepeating(const KeyAction& a) {
 // ténylegesen küldött, hogy ne menjen fölösleges felengedés a hostnak (és ne
 // tiltsuk le indokolatlanul a többi gombot a késleltetés idejére).
 static void finishRepeat() {
-  if (repeatTapPending) endRepeatTap();   // a függő impulzust azonnal lezárjuk
+  if (repeatTapPending) {
+    hidTapRelease(repeatTapModifier);
+    repeatTapPending = false;
+  }
+  // Ha még az első lenyomás sem sikerült, a korábbi rövid nyomás
+  // felengedésének típusa és időzítése maradjon érintetlen.
+  if (repeatType != ACT_NONE && pressedTargetCount) {
+    hasKeyPressed = repeatType == ACT_KEY;
+    hasConsumerKeyPressed = repeatType == ACT_CONSUMER;
+  }
   repeatButton = -1;
-  repeatDue = false;
   duringLongpress = false;
   repeatType = ACT_NONE;
-  hidMarkHeld(repeatSentConsumer);
 }
 
 // Ismétlés azonnali lezárása, ha egy másik gomb veszi át. Itt nem bízhatjuk a
 // felengedést a főciklusra: az új ismétlés még előtte felülírná a célpont-
 // listát, és a régi célponton beragadna a billentyű.
 static void abortRepeat() {
+  burstActive = false;
   repeatTapPending = false;
   repeatType = ACT_NONE;
   repeatButton = -1;
-  repeatDue = false;
   duringLongpress = false;
   hidReleaseAll();
 }
@@ -1613,21 +1663,12 @@ static void startBurst(const KeyAction& a) {
   uint16_t hold = a.holdMs;
   if (hold > ZW_MAX_HOLD_MS) hold = ZW_MAX_HOLD_MS;
 
+  // A célpontlista még az előző rövid nyomáshoz is tartozhat.
+  // Csak az új jelentés tényleges sikere indíthat időzített küldést.
+  if (!sendRepeat(a)) return;
   burstAction = a;
-  // A repeatButton egy nem létező gomb sorszámát kapja: így egyetlen gomb
-  // hosszú nyomása sem tudja véletlenül átvenni vagy lezárni ezt a küldést.
   repeatButton = ZW_BURST_SLOT;
   lastRepeatMillis = millis();
-  sendRepeat(burstAction);   // az első küldés azonnal menjen ki
-
-  // Ha egyetlen célpont sem volt csatlakozva, ki sem ment semmi — ilyenkor nem
-  // indítjuk el a küldést, különben a beállított ideig fölöslegesen blokkolná
-  // az összes többi gombot (a sendKeyboard() ugyanígy csak visszatér).
-  if (pressedTargetCount == 0) {
-    repeatButton = -1;
-    duringLongpress = false;
-    return;
-  }
   burstActive = true;
   burstEndMillis = millis() + hold;
 }
@@ -1637,8 +1678,9 @@ static void startBurst(const KeyAction& a) {
 // A megszakítást kiváltó gombnyomás maga NEM hajtódik végre — így továbbra sem
 // mehet ki két parancs egymásra torlódva.
 static void cancelBurst() {
-  burstActive = false;
-  finishRepeat();
+  // A beállított idő már letelt, a normál 100 ms-os késleltetés itt
+  // megnyújtaná a rövid (pl. 50 ms-os) küldést.
+  abortRepeat();
 }
 
 // A főciklusból hívjuk: fenntartja, majd a beállított idő végén lezárja a
@@ -1648,8 +1690,7 @@ void updateBurst() {
   unsigned long now = millis();
 
   if ((long)(now - burstEndMillis) >= 0) {
-    burstActive = false;
-    finishRepeat();
+    cancelBurst();
     return;
   }
 
@@ -1703,8 +1744,10 @@ static void onLongStart(uint8_t btn) {
       abortRepeat();
     }
     repeatButton = (int8_t)btn;
-    repeatDue = true;  // az első ismétlés azonnal menjen ki
+    // A OneButton a következő tickben már felengedést is észlelhet,
+    // ekkor a DuringLongPress egyszer sem futna le.
     lastRepeatMillis = millis();
+    sendRepeat(a);
   } else {
     fireAction(btn, EV_LONG);
   }
@@ -1749,8 +1792,7 @@ static void onLongDuring(uint8_t btn) {
   uint16_t interval = repeatInterval(a);
 
   unsigned long now = millis();
-  if (!repeatDue && (now - lastRepeatMillis) < interval) return;
-  repeatDue = false;
+  if ((now - lastRepeatMillis) < interval) return;
   lastRepeatMillis = now;
   sendRepeat(a);
 }
@@ -1915,12 +1957,29 @@ static void cmdBat() {
   Serial.println(line);
 }
 
-static void cmdSetTarget(const char* args) {
-  unsigned m, mask;
-  if (sscanf(args, "%u %u", &m, &mask) != 2) {
-    Serial.println("ERR ARGS");
-    return;
+// A protokoll minden mezője legfeljebb 16 bites. A túl nagy és negatív
+// számot a mező saját tartományellenőrzése utasítja el (RANGE vagy VALUE).
+// A teljes sort feldolgozzuk, így hibás opcionális mező sem tűnhet el.
+static int parseArgs(const char* args, unsigned* values, int capacity) {
+  int count = 0;
+  while (true) {
+    while (*args == ' ' || *args == '\t') args++;
+    if (!*args) return count;
+    if (count == capacity) return -1;
+    const bool negative = *args == '-';
+    if (negative) args++;
+    if (*args < '0' || *args > '9') return -1;
+    unsigned value = 0;
+    do {
+      if (value <= UINT16_MAX) value = value * 10 + (*args - '0');
+      args++;
+    } while (*args >= '0' && *args <= '9');
+    if (*args && *args != ' ' && *args != '\t') return -1;
+    values[count++] = negative ? UINT32_MAX : value;
   }
+}
+
+static void cmdSetTarget(unsigned m, unsigned mask) {
   if (m >= ZW_NUM_MODES) {
     Serial.println("ERR RANGE");
     return;
@@ -1934,17 +1993,12 @@ static void cmdSetTarget(const char* args) {
 }
 
 // ASSIGN <slot> <conn_hdl>: az adott élő kapcsolat BLE címét a fiókhoz köti.
-static void cmdAssign(const char* args) {
-  unsigned s, h;
-  if (sscanf(args, "%u %u", &s, &h) != 2) {
-    Serial.println("ERR ARGS");
-    return;
-  }
-  if (s >= ZW_NUM_SLOTS) {
+static void cmdAssign(unsigned s, unsigned h) {
+  if (s >= ZW_NUM_SLOTS || h >= BLE_CONN_HANDLE_INVALID) {
     Serial.println("ERR RANGE");
     return;
   }
-  if (!Bluefruit.connected((uint16_t)h)) {
+  if (!bleStarted || !Bluefruit.connected((uint16_t)h)) {
     Serial.println("ERR NOTCONNECTED");
     return;
   }
@@ -1975,12 +2029,7 @@ static void cmdAssign(const char* args) {
   Serial.println("OK");
 }
 
-static void cmdClearSlot(const char* args) {
-  unsigned s;
-  if (sscanf(args, "%u", &s) != 1) {
-    Serial.println("ERR ARGS");
-    return;
-  }
+static void cmdClearSlot(unsigned s) {
   if (s >= ZW_NUM_SLOTS) {
     Serial.println("ERR RANGE");
     return;
@@ -1989,16 +2038,9 @@ static void cmdClearSlot(const char* args) {
   Serial.println("OK");
 }
 
-static void cmdSet(const char* args) {
-  unsigned m, b, e, t, mod, code, rep, ms;
-  unsigned tgt = 0;   // elhagyható: 0 = az üzemmód célpontja érvényes
-  unsigned hold = 0;  // elhagyható: 0 = rövid impulzus (a korábbi viselkedés)
-  int got = sscanf(args, "%u %u %u %u %u %u %u %u %u %u",
-                   &m, &b, &e, &t, &mod, &code, &rep, &ms, &tgt, &hold);
-  if (got < 8 || got > 10) {
-    Serial.println("ERR ARGS");
-    return;
-  }
+static void cmdSet(const unsigned* v) {
+  const unsigned m = v[0], b = v[1], e = v[2], t = v[3], mod = v[4];
+  const unsigned code = v[5], rep = v[6], ms = v[7], tgt = v[8], hold = v[9];
   if (m >= ZW_NUM_MODES || b >= ZW_NUM_BUTTONS || e >= ZW_NUM_EVENTS) {
     Serial.println("ERR RANGE");
     return;
@@ -2062,9 +2104,8 @@ static void cmdSet(const char* args) {
   Serial.println("OK");
 }
 
-static void cmdMode(const char* args) {
-  unsigned n;
-  if (sscanf(args, "%u", &n) == 1) {
+static void cmdMode(bool setMode, unsigned n) {
+  if (setMode) {
     if (n >= ZW_NUM_MODES) {
       Serial.println("ERR RANGE");
       return;
@@ -2093,8 +2134,36 @@ static void processCommand(char* cmd) {
 
   for (char* p = cmd; *p; p++) *p = toupper((unsigned char)*p);
 
-  if (cmd[0] == 0) {
-    return;
+  if (!cmd[0]) return;
+
+  unsigned values[10] = {};  // az elhagyott SET cél és küldési hossz nulla
+  const int count = parseArgs(args, values, 10);
+  if (count < 0) {
+    Serial.println("ERR ARGS");
+  } else if (strcmp(cmd, "SET") == 0) {
+    if (count < 8) Serial.println("ERR ARGS");
+    else cmdSet(values);
+  } else if (strcmp(cmd, "SETTARGET") == 0) {
+    if (count != 2) Serial.println("ERR ARGS");
+    else cmdSetTarget(values[0], values[1]);
+  } else if (strcmp(cmd, "ASSIGN") == 0) {
+    if (count != 2) Serial.println("ERR ARGS");
+    else cmdAssign(values[0], values[1]);
+  } else if (strcmp(cmd, "CLEARSLOT") == 0) {
+    if (count != 1) Serial.println("ERR ARGS");
+    else cmdClearSlot(values[0]);
+  } else if (strcmp(cmd, "MODE") == 0) {
+    if (count > 1) Serial.println("ERR ARGS");
+    else cmdMode(count == 1, values[0]);
+  } else if (strcmp(cmd, "DBG") == 0) {
+    if (count > 1 || values[0] > 1) {
+      Serial.println("ERR ARGS");
+      return;
+    }
+    if (count) debugSerial = values[0] != 0;
+    Serial.println(debugSerial ? "OK DBG 1" : "OK DBG 0");
+  } else if (count != 0) {
+    Serial.println("ERR ARGS");
   } else if (strcmp(cmd, "PING") == 0) {
     char line[112];
     snprintf(line, sizeof(line),
@@ -2105,16 +2174,8 @@ static void processCommand(char* cmd) {
     Serial.println(line);
   } else if (strcmp(cmd, "GET") == 0) {
     cmdGet();
-  } else if (strcmp(cmd, "SET") == 0) {
-    cmdSet(args);
-  } else if (strcmp(cmd, "SETTARGET") == 0) {
-    cmdSetTarget(args);
   } else if (strcmp(cmd, "PEERS") == 0) {
     cmdPeers();
-  } else if (strcmp(cmd, "ASSIGN") == 0) {
-    cmdAssign(args);
-  } else if (strcmp(cmd, "CLEARSLOT") == 0) {
-    cmdClearSlot(args);
   } else if (strcmp(cmd, "SAVE") == 0) {
     Serial.println(saveKeymap() ? "OK SAVED" : "ERR SAVE");
   } else if (strcmp(cmd, "LOAD") == 0) {
@@ -2122,28 +2183,25 @@ static void processCommand(char* cmd) {
   } else if (strcmp(cmd, "DEFAULTS") == 0) {
     loadDefaultKeymap();
     Serial.println("OK DEFAULTS");
-  } else if (strcmp(cmd, "MODE") == 0) {
-    cmdMode(args);
   } else if (strcmp(cmd, "BAT") == 0) {
     cmdBat();
-  } else if (strcmp(cmd, "DBG") == 0) {
-    unsigned n;
-    if (sscanf(args, "%u", &n) == 1) debugSerial = (n != 0);
-    char line[20];
-    snprintf(line, sizeof(line), "OK DBG %u", (unsigned)(debugSerial ? 1 : 0));
-    Serial.println(line);
   } else {
     Serial.println("ERR UNKNOWN");
   }
 }
 
 void handleSerial() {
-  while (Serial.available()) {
-    char c = (char)Serial.read();
-    if (c == '\r') continue;
+  // Folyamatos bemenet mellett is térjünk vissza a gombokhoz és a watchdoghoz.
+  for (int remaining = Serial.available(); remaining > 0; --remaining) {
+    const int next = Serial.read();
+    if (next < 0) break;
+    const char c = (char)next;
     if (c == '\n') {
+      if (cmdLen && cmdBuf[cmdLen - 1] == '\r') cmdLen--;
       if (cmdOverflow) {
         Serial.println("ERR TOOLONG");
+      } else if (memchr(cmdBuf, 0, cmdLen) || memchr(cmdBuf, '\r', cmdLen)) {
+        Serial.println("ERR ARGS");
       } else {
         cmdBuf[cmdLen] = 0;
         processCommand(cmdBuf);

@@ -2537,6 +2537,129 @@ int main() {
   expect(send("MODE 0"), "OK MODE 0", "R84 vissza");
   std::cout << "-- R84 tab elvalaszto a parancs utan\n";
 
+  // R85) Az egyik host mar tartja a gombot, de az ujabb jelentes elvész.
+  connectPeer(0, 0xA0); connectPeer(1, 0xB0);
+  loadDefaultKeymap();
+  resetKeyState();
+  send("SET 0 3 2 1 0 81 1 70");
+  longPressStart4(); longPress4();
+  assert(g_sentTo[0] == 1 && g_sentTo[1] == 1);
+  g_notifyFail = 1;
+  g_millis += 80; longPress4();
+  assert(g_sentTo[0] == 1 && g_sentTo[1] == 2);
+  g_releasedTo[0] = g_releasedTo[1] = 0;
+  longPressStop4(); loop(); g_millis += 120; loop();
+  assert(g_releasedTo[0] == 1 && g_releasedTo[1] == 1);
+
+  // Ket Tab kozott is fel kell engedni az Altot, ha masik gomb veszi at.
+  jelenlegiUzemmod = mediaVezerloUzemmod;
+  longPressStart2(); longPress2(); settleTap();
+  assert(g_lastModifier == KEYBOARD_MODIFIER_LEFTALT);
+  longPressStart4(); longPress4();
+  assert(g_lastModifier == 0);
+  longPressStop2(); longPressStop4(); loop(); g_millis += 120; loop();
+
+  // Az elveszett koztes felengedest is ujra kell probalni.
+  resetKeyState();
+  longPressStart4(); longPress4();
+  g_notifyFail = 1;
+  settleTap(); loop();
+  assert(g_consumerReleaseCount >= 2);
+  longPressStop4(); loop(); g_millis += 120; loop();
+  std::cout << "-- R85 reszleges kuldesi hiba es Alt+Tab atvetele\n";
+
+  // R86) 50 ms-os kuldes utan ne varjon meg a 100 ms-os alap impulzusra.
+  resetKeyState();
+  send("SET 2 0 0 1 0 80 0 60 0 50");
+  click1(); loop(); g_millis += 50; loop();
+  assert(!burstActive && !hidHolding() && g_keyReleaseCount == 2);
+  // Az elozo rovid nyomas celpontja nem bizonyitja az uj kuldes sikeret.
+  send("ASSIGN 0 0"); disconnectPeer(1);
+  send("SET 2 0 0 1 0 80 0 60 2 5000");
+  click2(); click1();
+  assert(!burstActive && hasConsumerKeyPressed);
+  loop(); g_millis += 120; loop();
+  assert(!hidHolding());
+  std::cout << "-- R86 pontos rovid kuldes es hianyzo celpont\n";
+
+  // R87) Rossz parameter nem valtoztathatja meg az eszkoz allapotat.
+  const std::string before = send("GET");
+  expect(send("ASSIGN 1 65536"), "ERR RANGE", "handle tulcsordulas");
+  assert(slotOfConnTest(0) == 0);
+  for (const char* bad : {"SET 0 0 0 1 0 44 0 60 x", "SET 0 0 0 1 0 44 0 60 0 0 1",
+                          "MODE 4294967297", "MODE 0oops", "DBG 2", "DEFAULTS xyz",
+                          "SETTARGET 0 2x", "CLEARSLOT 0 1"}) {
+    expect(send(bad), "ERR ", bad);
+  }
+  expect(send(std::string("MODE 0\0x", 8)), "ERR ", "beagyazott nulla");
+  assert(jelenlegiUzemmod == mediaVezerloUzemmod && slotOfConnTest(0) == 0);
+  assert(send("GET") == before);
+  std::cout << "-- R87 hibas szamok es tobblet argumentumok\n";
+
+  // R88) A helyes CRC-ju fajl vegere kerult szemet is hiba.
+  assert(saveKeymap());
+  g_fs[KEYMAPFILE] += "!";
+  assert(!loadKeymap());
+  assert(send("GET") == before);
+  assert(saveKeymap());
+  const std::string saved = g_fs[KEYMAPFILE];
+  send("DEFAULTS");
+  InternalFS.damageOnClose = true;
+  assert(!saveKeymap());
+  InternalFS.damageOnClose = false;
+  assert(g_fs[KEYMAPFILE] == saved);
+  std::cout << "-- R88 pontos meret es lezaras utani ellenorzes\n";
+
+  // R89) Csak a sikeres BAS ertesites szamit, kapcsolatonkent kulon.
+  disconnectPeer(0);
+  lastBatteryPercent = 0xFF;
+  g_adcRaw = 1706;
+  updateBatteryTest(true);
+  expect(send("BAT"), " SENT=-1 ", "kapcsolat nelkul nincs ertesites");
+  connectPeer(0, 0xA0); connectPeer(1, 0xB0);
+  g_batteryNotifyCount = 0;
+  blebas.failHandle = 0;
+  g_adcRaw = 1936;
+  updateBatteryTest(true);
+  assert(g_batteryNotifyCount == 1 && g_batteryNotified[1] == g_batteryPercent);
+  blebas.failHandle = -1;
+  updateBatteryTest(true);
+  assert(g_batteryNotifyCount == 2 && g_batteryNotified[0] == g_batteryPercent);
+  g_millis += ZW_BATTERY_ANNOUNCE_MS + 1; loop();
+  assert(g_batteryNotifyCount == 2);
+  std::cout << "-- R89 akkuertesites kapcsolatonkent\n";
+
+  // R90) OneButton: a start után közvetlenül stop is jöhet.
+  send("CLEARSLOT 0"); send("CLEARSLOT 1");
+  resetKeyState();
+  longPressStart4(); longPressStop4();
+  assert(g_consumerCount == 2);
+  loop(); g_millis += 120; loop();
+  assert(!hidHolding());
+
+  // R91) Sikertelen induláskor ne hirdessünk használhatatlan HID eszközt.
+  disconnectPeer(0); disconnectPeer(1);
+  Bluefruit.Advertising.stop();
+  Bluefruit.beginOk = false;
+  setup(); loop();
+  assert(!Bluefruit.Advertising.isRunning() && !basStarted);
+  expect(send("PING"), "OK ZWIFT_BUTTONS", "BLE hiba mellett is elerheto USB");
+  Bluefruit.beginOk = true;
+  blehid.beginError = 1;
+  setup(); loop();
+  assert(!Bluefruit.Advertising.isRunning());
+  blehid.beginError = 0;
+  g_basBeginErr = 1;
+  setup(); loop();
+  assert(Bluefruit.Advertising.isRunning() && !basStarted);
+  expect(send("BAT"), " BAS=0 ", "BAS hiba");
+  g_basBeginErr = 0;
+  InternalFS.beginOk = false;
+  setup(); loop();
+  expect(send("SAVE"), "ERR SAVE", "sikertelen csatolas utan nincs iras");
+  expect(send("LOAD"), "ERR LOAD", "sikertelen csatolas utan nincs olvasas");
+  std::cout << "-- R90-91 rovid hosszu nyomas es indulasi hibak\n";
+
   std::cout << "\nMINDEN TESZT SIKERES\n";
   return 0;
 }

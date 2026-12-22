@@ -12,7 +12,9 @@ extern bool g_fsRenameFail;  // teszt: minden atnevezes hibara fusson
 extern bool g_fsRemoveFail;  // teszt: a torles hibara fusson
 class InternalFSClass {
  public:
-  void begin() {} void end() {}
+  bool damageOnClose = false;
+  bool beginOk = true;
+  bool begin() { return beginOk; } void end() {}
   bool remove(const char* n) { if (g_fsRemoveFail) return false; return g_fs.erase(n) > 0; }
   bool rename(const char* o, const char* n) {
     if (g_fsRenameFail) return false;
@@ -33,7 +35,12 @@ class File {
   bool truncate();
   size_t write(const uint8_t* buf, size_t len);
   size_t write(const char* buf, size_t len) { return write((const uint8_t*)buf, len); }
-  void close() { open_ = false; }
+  uint32_t size() { return g_fs[name_].size(); }
+  void close() {
+    if (mode_ == FILE_O_WRITE && InternalFS.damageOnClose && !g_fs[name_].empty())
+      g_fs[name_][0] ^= 1;
+    open_ = false;
+  }
  private:
   bool open_ = false; std::string name_; int mode_ = 0; size_t pos_ = 0;
 };
