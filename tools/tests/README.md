@@ -33,7 +33,7 @@ PYTHON=/usr/bin/python3.12 tools/tests/run_all.sh
 | `firmware_test.cpp` | A teljes `.ino` a `stubs/` alatti Arduino/BLE/LittleFS utánzatok ellen: gombkezelés, ismétlés, időzített küldés, cél-eszközök, kapcsolat-vesztés, beragadt gomb, watchdog, akkumulátor-jelzés, mentés/betöltés, formátum-migráció, soros protokoll. Közel 100 tesztcsoport. |
 | `single_conn.cpp` | Ugyanaz a firmware `ZW_MAX_CONNECTIONS=1`-gyel fordítva – az egykapcsolatos mód is működőképes marad. |
 | `gui_test.py` | A valódi Tkinter felület felépítése és végigkattintgatása: szerkesztő ablak, billentyű-felvétel, ellenőrzések, JSON mentés/betöltés, cella-feliratok. ~190 ellenőrzés. |
-| `integration_test.py` | A valódi Python `DeviceLink` a valódi firmware-kóddal beszélget: a `bridge.cpp` a lefordított firmware-t soros hídként futtatja, a program pedig ezen keresztül olvassa/írja a kiosztást. |
+| `integration_test.py` | A valódi Python `DeviceLink` a valódi firmware-kóddal beszélget: a `bridge.cpp` a lefordított firmware-t soros hídként futtatja, a program pedig ezen keresztül olvassa/írja a kiosztást. A két oldal értékellenőrzését 2500 reprodukálható esettel hasonlítja össze. |
 | `conn_test.py` | Kapcsolat-hibák: nem nyitható port, néma eszköz, régi protokoll-verzió, bontás. |
 | `proto_test.py` | A soros protokoll mezői és a `default_keymap.json` egyezése a firmware gyári kiosztásával. |
 
@@ -94,3 +94,25 @@ A firmware jelenlegi állapota **valódi hardveren ellenőrzött**: Windows PC �
 telefon egyidejű kapcsolattal, a Siri indításával együtt. A tesztkészlet ettől
 függetlenül hasznos marad: a további módosításokat fogja meg, mielőtt az
 eszközre kerülnének.
+
+## Hardveres ellenőrzés
+
+A szoftveres tesztek után XIAO nRF52840-en is érdemes ellenőrizni a rádiót,
+a tényleges időzítést és a mentést. Tesztelés előtt mentsd fájlba a kiosztást,
+és jegyezd fel a PC és a telefon hozzárendelését.
+
+1. Párosíts egy PC-t és egy telefont. Ellenőrizd külön a PC, a telefon és a
+   mindkettő célbeállítást. Ismételd meg fordított csatlakozási sorrenddel.
+2. Média módban tartsd nyomva a Gomb 2-t. Két Alt+Tab lépés között vedd át
+   az ismétlést a Gomb 4-gyel. Az Alt engedjen fel, és a hangerő csak a
+   Gomb 4 felengedéséig változzon.
+3. Ismétlés közben kapcsold le az egyik host Bluetooth-kapcsolatát.
+   A másikon a gomb elengedése állítsa le az ismétlést. Próbáld ki az
+   újracsatlakozást is.
+4. Próbálj 50, 500 és 5000 ms-os küldést. Hosszú küldésnél egy újabb
+   felismert gombesemény szakítsa meg a küldést.
+5. Ellenőrizd a `BAT` választ és a fogadókon megjelenő töltöttséget.
+   A `SENT` mező a könyvtár által elfogadott küldést jelzi.
+6. Küldj és ments egy tesztkiosztást, válts üzemmódot, majd indítsd újra
+   az eszközt. Olvasd vissza a kiosztást, ellenőrizd a hozzárendeléseket és
+   az üzemmódot. Próbáld ki a 15 perces alvást és a D2 gombos ébresztést.

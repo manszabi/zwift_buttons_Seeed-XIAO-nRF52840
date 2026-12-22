@@ -11,7 +11,10 @@ Futtatás:
 """
 
 import json
+import os
+import re
 import sys
+import tempfile
 import time
 import tkinter as tk
 from pathlib import Path
@@ -147,15 +150,13 @@ class Action:
 
     @staticmethod
     def from_dict(d):
-        return Action(
-            int(d.get("type", ACT_NONE)),
-            int(d.get("modifier", 0)),
-            int(d.get("code", 0)),
-            int(d.get("repeat", 0)),
-            int(d.get("repeat_ms", 60)),
-            int(d.get("target", TARGET_INHERIT)),
-            int(d.get("hold_ms", 0)),
-        )
+        if not isinstance(d, dict) or "type" not in d:
+            raise ValueError("Hiányos művelet.")
+        if any(type(d[k]) is not int for k in Action.__slots__ if k in d):
+            raise ValueError("A művelet mezői csak egész számok lehetnek.")
+        if d["type"] in (ACT_KEY, ACT_CONSUMER) and "code" not in d:
+            raise ValueError("Hiányzik a billentyűkód.")
+        return Action(**{k: d[k] for k in Action.__slots__ if k in d})
 
 
 def _parse_keymap_file(data, notes=None):
@@ -177,23 +178,43 @@ def _parse_keymap_file(data, notes=None):
     keymap = empty_keymap()
     targets = default_targets()
     migrated = 0
-    try:
-        file_version = int(data.get("version", 1))
-    except (TypeError, ValueError):
-        file_version = 1
-    for m, mode in enumerate(data["modes"][:NUM_MODES]):
-        mask = int(mode.get("target", targets[m]))
-        if 1 <= mask <= TARGET_ALL:
+    if not isinstance(data, dict) or data.get("format") != FILE_FORMAT:
+        raise ValueError("Ismeretlen kiosztásformátum.")
+    file_version = data.get("version", 1)
+    if type(file_version) is not int or not 1 <= file_version <= FILE_VERSION:
+        raise ValueError("Nem támogatott fájlverzió.")
+    modes = data.get("modes")
+    if not isinstance(modes, list) or len(modes) != NUM_MODES:
+        raise ValueError(f"Pontosan {NUM_MODES} üzemmód szükséges.")
+    for m, mode in enumerate(modes):
+        if not isinstance(mode, dict) or not isinstance(mode.get("buttons"), list):
+            raise ValueError(f"Hiányzó gomblista ({MODE_NAMES[m]}).")
+        if len(mode["buttons"]) != NUM_BUTTONS:
+            raise ValueError(f"{MODE_NAMES[m]} esetén {NUM_BUTTONS} gomb szükséges.")
+        if file_version >= 2 or "target" in mode:
+            mask = mode.get("target")
+            if type(mask) is not int or not 1 <= mask <= TARGET_ALL:
+                raise ValueError(f"Érvénytelen cél ({MODE_NAMES[m]}).")
             targets[m] = mask
-        for b, button in enumerate(mode["buttons"][:NUM_BUTTONS]):
-            for e in range(NUM_EVENTS):
-                entry = button.get(EVENT_KEYS[e])
-                if entry:
-                    action = Action.from_dict(entry)
-                    if file_version < 4 and action.repeat == REPEAT_ENABLED:
-                        action.repeat |= REPEAT_RELEASE
-                        migrated += 1
-                    keymap[m][b][e] = action
+        for b, button in enumerate(mode["buttons"]):
+            if not isinstance(button, dict):
+                raise ValueError(f"Hibás gomb ({MODE_NAMES[m]}, {b + 1}).")
+            for e, event in enumerate(EVENT_KEYS):
+                entry = button.get(event)
+                if file_version == FILE_VERSION and (
+                        not isinstance(entry, dict) or not all(k in entry for k in Action.__slots__)):
+                    raise ValueError(f"Hiányos bejegyzés ({MODE_NAMES[m]}, {b + 1}, {event}).")
+                action = Action.from_dict(entry)
+                if file_version < 5 and e != EV_LONG and not action.hold_ms:
+                    # Az 5-ös verzió előtt rövid/dupla nyomás nem ismétlődhetett.
+                    action.repeat = 0
+                if file_version < 4 and action.repeat == REPEAT_ENABLED:
+                    action.repeat |= REPEAT_RELEASE
+                    migrated += 1
+                keymap[m][b][e] = action
+    problems = validate_config(keymap, targets)
+    if problems:
+        raise ValueError(problems[0])
     if migrated and notes is not None:
         notes.append(
             f"A fájl régi formátumú ({file_version}); {migrated} ismétlődő "
@@ -229,6 +250,8 @@ def validate_config(keymap, targets):
                     problems.append(
                         f"{where}: a média kód a HID tartományon kívül esik "
                         f"(0x{a.code:04X} > 0x{CONSUMER_MAX_USAGE:04X})")
+                if a.type not in (ACT_KEY, ACT_CONSUMER) and not 0 <= a.code <= 0xFFFF:
+                    problems.append(f"{where}: érvénytelen kód ({a.code})")
                 if not 0 <= a.repeat <= REPEAT_MASK:
                     problems.append(f"{where}: érvénytelen ismétlés ({a.repeat})")
                 elif a.repeat and not a.repeat & REPEAT_ENABLED:
@@ -261,6 +284,27 @@ def validate_config(keymap, targets):
     return problems
 
 
+def _save_keymap_file(path, data):
+    """Csak a teljesen kiírt fájllal cseréljük le a korábbi mentést."""
+    destination = Path(path)
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False,
+                                         dir=destination.parent) as temp:
+            temp_path = Path(temp.name)
+            json.dump(data, temp, indent=2, ensure_ascii=False)
+            temp.flush()
+            os.fsync(temp.fileno())
+        temp_path.replace(destination)
+        temp_path = None
+    finally:
+        if temp_path is not None:
+            try:
+                temp_path.unlink()
+            except FileNotFoundError:
+                pass
+
+
 def default_targets():
     return list(DEFAULT_TARGETS)
 
@@ -279,6 +323,10 @@ class DeviceError(Exception):
     pass
 
 
+class DeviceRejected(DeviceError):
+    """A firmware kifejezett hibaválaszt adott."""
+
+
 class DeviceLink:
     """A firmware sor alapú konfigurációs protokollja fölötti burkoló."""
 
@@ -286,6 +334,7 @@ class DeviceLink:
         self.ser = None
         self.info = ""
         self.proto = 0
+        self._partial_line = b""
 
     @property
     def connected(self):
@@ -302,12 +351,11 @@ class DeviceLink:
             raise DeviceError(f"A port nem nyitható meg ({port}): {exc}") from exc
         # A TinyUSB CDC-nek kell egy pillanat, mire kész a kapcsolat.
         time.sleep(0.4)
-        self.ser.reset_input_buffer()
         # Bármi hiba esetén a portot le kell zárni, különben nyitva ragad, és a
         # program azt hinné, hogy van érvényes kapcsolat.
         try:
             self.info = self.command("PING", timeout=3.0)
-            if not self.info.startswith("OK ZWIFT_BUTTONS"):
+            if self.info.split()[:2] != ["OK", "ZWIFT_BUTTONS"]:
                 raise DeviceError(
                     "Az eszköz nem Zwift Buttons konfigurációs firmware-t futtat.")
             self.proto = self._parse_proto(self.info)
@@ -318,14 +366,16 @@ class DeviceLink:
                     f"Az eszközön régi firmware fut (protokoll {self.proto}, "
                     f"ehhez a programhoz {MIN_PROTO} kell). Töltsd fel az "
                     "eszközre a repóban lévő firmware aktuális változatát.")
+            fields = self.info.split()[2:]
+            required = {f"MODES={NUM_MODES}", f"BUTTONS={NUM_BUTTONS}",
+                        f"EVENTS={NUM_EVENTS}", f"SLOTS={NUM_SLOTS}"}
+            if not required.issubset(fields):
+                raise DeviceError("Az eszköz kiosztásának méretei nem kompatibilisek.")
+            # A DBG közben is megszakadhat az USB-kapcsolat.
+            self.command("DBG 0", timeout=1.5)
         except DeviceError:
             self.close()
             raise
-        # A gombok debug üzenetei ne zavarják a válaszokat.
-        try:
-            self.command("DBG 0", timeout=1.5)
-        except DeviceError:
-            pass
 
     def close(self):
         if self.ser is not None:
@@ -365,6 +415,7 @@ class DeviceLink:
         if not self.connected:
             raise DeviceError("Nincs kapcsolat az eszközzel.")
         try:
+            self._partial_line = b""
             self.ser.reset_input_buffer()
             self.ser.write((cmd + "\n").encode("ascii"))
             self.ser.flush()
@@ -376,6 +427,14 @@ class DeviceLink:
             raw = self.ser.readline()
         except Exception as exc:
             raise self._lost("Olvasási hiba", exc) from exc
+        # A pyserial időtúllépéskor a sor elejét is visszaadhatja.
+        raw = self._partial_line + raw
+        if len(raw) > 512:
+            raise DeviceError("Túl hosszú soros válasz.")
+        if not raw.endswith(b"\n"):
+            self._partial_line = raw
+            return ""
+        self._partial_line = b""
         return raw.decode("ascii", errors="replace").strip()
 
     def command(self, cmd, timeout=2.0):
@@ -389,10 +448,16 @@ class DeviceLink:
             line = self._readline()
             if not line:
                 continue
-            if line.startswith("OK"):
+            if line == "OK" or line.startswith("OK "):
+                expected = {"SAVE": "OK SAVED", "DEFAULTS": "OK DEFAULTS",
+                            "LOAD": "OK LOADED", "DBG 0": "OK DBG 0"}.get(cmd)
+                if cmd.partition(" ")[0] in ("SET", "SETTARGET", "ASSIGN", "CLEARSLOT"):
+                    expected = "OK"
+                if expected and line != expected:
+                    raise DeviceError(f"Váratlan válasz a(z) {cmd} parancsra ({line}).")
                 return line
             if line.startswith("ERR"):
-                raise DeviceError(f"Az eszköz hibát jelzett: {line} (parancs: {cmd})")
+                raise DeviceRejected(f"Az eszköz hibát jelzett: {line} (parancs: {cmd})")
         raise DeviceError(f"Időtúllépés, nincs válasz erre: {cmd}")
 
     # -- magas szint --
@@ -402,46 +467,43 @@ class DeviceLink:
         self._write("GET")
         keymap = empty_keymap()
         targets = default_targets()
-        seen = 0
+        seen = set()
+        seen_targets = set()
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             line = self._readline()
-            if not line:
-                continue
             if line == "END":
-                if seen != NUM_MODES * NUM_BUTTONS * NUM_EVENTS:
-                    raise DeviceError(f"Hiányos kiosztás érkezett ({seen} sor).")
+                if len(seen) != NUM_MODES * NUM_BUTTONS * NUM_EVENTS or len(seen_targets) != NUM_MODES:
+                    raise DeviceError(f"Hiányos kiosztás ({len(seen)} cella, {len(seen_targets)} cél).")
+                problems = validate_config(keymap, targets)
+                if problems:
+                    raise DeviceError(f"Hibás kiosztás az eszközön. {problems[0]}")
                 return keymap, targets
             if line.startswith("ERR"):
-                raise DeviceError(f"Az eszköz hibát jelzett: {line}")
-            if line.startswith("TARGET "):
-                parts = line.split()
-                if len(parts) == 3:
-                    try:
-                        m, mask = int(parts[1]), int(parts[2])
-                    except ValueError:
-                        continue
-                    # Érvénytelen maszkot nem viszünk tovább: a mentéskor
-                    # amúgy is elakadna, itt viszont még javítható.
-                    if 0 <= m < NUM_MODES and 1 <= mask <= TARGET_ALL:
-                        targets[m] = mask
-                continue
-            if not line.startswith("MAP "):
-                continue
+                raise DeviceRejected(f"Az eszköz hibát jelzett: {line}")
             parts = line.split()
-            if len(parts) not in (9, 10, 11):
+            if not parts or parts[0] not in ("MAP", "TARGET"):
                 continue
             try:
-                values = [int(x) for x in parts[1:]]
-            except ValueError:
-                continue
-            m, b, e, t, mod, code, rep, ms = values[:8]
-            tgt = values[8] if len(values) > 8 else TARGET_INHERIT
-            hold = values[9] if len(values) > 9 else 0
-            if m >= NUM_MODES or b >= NUM_BUTTONS or e >= NUM_EVENTS:
-                continue
-            keymap[m][b][e] = Action(t, mod, code, rep, ms, tgt, hold)
-            seen += 1
+                if not all(token.isdecimal() for token in parts[1:]):
+                    raise ValueError
+                if parts[0] == "TARGET":
+                    m, mask = map(int, parts[1:])
+                    if not 0 <= m < NUM_MODES or m in seen_targets:
+                        raise ValueError
+                    targets[m] = mask
+                    seen_targets.add(m)
+                else:
+                    # A 6-os protokolltól a MAP mindig tíz mezőt tartalmaz.
+                    m, b, e, t, mod, code, rep, ms, tgt, hold = map(int, parts[1:])
+                    if not (0 <= m < NUM_MODES and 0 <= b < NUM_BUTTONS and 0 <= e < NUM_EVENTS):
+                        raise ValueError
+                    if (m, b, e) in seen:
+                        raise ValueError
+                    keymap[m][b][e] = Action(t, mod, code, rep, ms, tgt, hold)
+                    seen.add((m, b, e))
+            except ValueError as exc:
+                raise DeviceError(f"Hibás vagy ismétlődő sor a kiosztásban: {line}") from exc
         raise DeviceError("Időtúllépés a kiosztás beolvasása közben.")
 
     def write_config(self, keymap, targets, progress=None):
@@ -487,32 +549,41 @@ class DeviceLink:
         kapcsolatok: [{'handle': int, 'addr': str, 'slot': int}, ...]
         """
         self._write("PEERS")
-        slots = [{"valid": False, "addr": "-"} for _ in range(NUM_SLOTS)]
+        slots = [None] * NUM_SLOTS
         conns = []
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             line = self._readline()
-            if not line:
-                continue
             if line == "END":
+                if None in slots:
+                    raise DeviceError("Hiányos eszközlista.")
                 return slots, conns
             if line.startswith("ERR"):
-                raise DeviceError(f"Az eszköz hibát jelzett: {line}")
+                raise DeviceRejected(f"Az eszköz hibát jelzett: {line}")
             parts = line.split()
-            if line.startswith("SLOT ") and len(parts) == 4:
-                try:
-                    idx, valid = int(parts[1]), int(parts[2])
-                except ValueError:
-                    continue
-                if 0 <= idx < NUM_SLOTS:
-                    slots[idx] = {"valid": bool(valid), "addr": parts[3]}
-            elif line.startswith("CONN ") and len(parts) >= 4:
-                try:
-                    conns.append({"handle": int(parts[1]), "addr": parts[2],
-                                  "slot": int(parts[3]),
-                                  "bonded": bool(int(parts[4])) if len(parts) > 4 else True})
-                except ValueError:
-                    continue
+            if not parts or parts[0] not in ("SLOT", "CONN"):
+                continue
+            try:
+                address = r"(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}"
+                if parts[0] == "SLOT":
+                    idx, valid, addr = parts[1:]
+                    idx = int(idx)
+                    if not 0 <= idx < NUM_SLOTS or slots[idx] is not None:
+                        raise ValueError
+                    if valid not in ("0", "1") or not re.fullmatch(address if valid == "1" else "-", addr):
+                        raise ValueError
+                    slots[idx] = {"valid": valid == "1", "addr": addr}
+                else:
+                    handle, addr, slot, bonded = parts[1:]
+                    handle, slot = int(handle), int(slot)
+                    if (not 0 <= handle < 0xFFFF or not -1 <= slot < NUM_SLOTS
+                            or bonded not in ("0", "1") or not re.fullmatch(address, addr)
+                            or any(c["handle"] == handle for c in conns)):
+                        raise ValueError
+                    conns.append({"handle": handle, "addr": addr, "slot": slot,
+                                  "bonded": bonded == "1"})
+            except ValueError as exc:
+                raise DeviceError(f"Hibás eszközadat: {line}") from exc
         raise DeviceError("Időtúllépés az eszközlista beolvasása közben.")
 
     def assign_slot(self, slot, conn_handle):
@@ -524,8 +595,10 @@ class DeviceLink:
     def save_to_flash(self):
         try:
             return self.command("SAVE", timeout=5.0)
+        except DeviceRejected:
+            raise
         except DeviceError as exc:
-            # A parancs kiment; ha csak a válasz veszett el, az eszköz akár el is
+            # Ha csak a válasz veszett el, az eszköz akár el is
             # menthette. Ezt nem tudjuk eldönteni, ne állítsunk mást.
             raise DeviceError(
                 f"{exc}\n\nA mentés eredménye bizonytalan: az eszköz lehet, hogy "
@@ -1115,6 +1188,7 @@ class App(ttk.Frame):
         self.cells = {}
         self.target_vars = {}
         self.dirty = False
+        self.device_synced = False
 
         self._build()
         self.refresh_ports()
@@ -1205,6 +1279,7 @@ class App(ttk.Frame):
     def _on_target_changed(self, mode):
         self.targets[mode] = self.target_vars[mode].get()
         self.dirty = True
+        self.device_synced = False
         # Az öröklődő cellák felirata az üzemmód célpontját mutatja, ezért újra
         # kell írni őket.
         self._refresh_all_cells()
@@ -1233,6 +1308,7 @@ class App(ttk.Frame):
             self.cells[(mode, button, event)].configure(
                 text=dialog.result.cell_label(self.targets[mode]))
             self.dirty = True
+            self.device_synced = False
             self._set_status("Módosítva – a „Küldés az eszközre” gombbal lép érvénybe.")
 
     # -- kapcsolat --
@@ -1273,6 +1349,7 @@ class App(ttk.Frame):
         port = self._ports[idx]
         try:
             self._busy(True)
+            self.device_synced = False
             self.link.open(port)
         except DeviceError as exc:
             self._set_status(str(exc), error=True)
@@ -1308,8 +1385,13 @@ class App(ttk.Frame):
 
     # -- eszköz műveletek --
 
+    def _can_replace_keymap(self):
+        return not self.dirty or messagebox.askokcancel(
+            "Kiosztás cseréje",
+            "A helyi, el nem mentett módosítások elvesznek. Folytatod?")
+
     def on_read_device(self):
-        if not self._require_link():
+        if not self._require_link() or not self._can_replace_keymap():
             return
         try:
             self._busy(True)
@@ -1322,6 +1404,7 @@ class App(ttk.Frame):
             self._sync_link_state()
         self._refresh_all_cells()
         self.dirty = False
+        self.device_synced = True
         self._set_status("A kiosztás beolvasva az eszközről.")
 
     def on_write_device(self):
@@ -1329,6 +1412,7 @@ class App(ttk.Frame):
             return
         try:
             self._busy(True)
+            self.device_synced = False
             self.link.write_config(
                 self.keymap, self.targets,
                 progress=lambda d, t: self._set_status(
@@ -1340,11 +1424,18 @@ class App(ttk.Frame):
             self._busy(False)
             self._sync_link_state()
         self.dirty = False
+        self.device_synced = True
         self._set_status("A kiosztás elküldve. Azonnal érvényes; a végleges "
                          "megőrzéshez mentsd az eszköz memóriájába.")
 
     def on_save_device(self):
         if not self._require_link():
+            return
+        if not self.device_synced and not messagebox.askokcancel(
+                "Mentés az eszközön",
+                "Az eszköz aktuális kiosztása eltérhet az ablakban láthatótól. "
+                "A helyi módosításokhoz előbb válaszd a „Küldés az eszközre” gombot.\n\n"
+                "Mented az eszköz jelenlegi kiosztását és hozzárendeléseit?"):
             return
         try:
             self._busy(True)
@@ -1367,6 +1458,7 @@ class App(ttk.Frame):
             return
         try:
             self._busy(True)
+            self.device_synced = False
             self.link.load_defaults()
             self.keymap, self.targets = self.link.read_config()
         except DeviceError as exc:
@@ -1377,6 +1469,7 @@ class App(ttk.Frame):
             self._sync_link_state()
         self._refresh_all_cells()
         self.dirty = False
+        self.device_synced = True
         self._set_status("Gyári kiosztás betöltve az eszközre (még nincs elmentve).")
 
     def on_peers(self):
@@ -1384,6 +1477,9 @@ class App(ttk.Frame):
             return
         dialog = PeersDialog(self.master, self.link)
         self.master.wait_window(dialog)
+        self._sync_link_state()
+        if not self.link.connected:
+            return
         self._set_status("Eszköz-hozzárendelés lezárva. A megőrzéshez mentsd "
                          "az eszköz memóriájába.")
 
@@ -1412,8 +1508,7 @@ class App(ttk.Frame):
             ],
         }
         try:
-            with open(path, "w", encoding="utf-8") as fh:
-                json.dump(data, fh, indent=2, ensure_ascii=False)
+            _save_keymap_file(path, data)
         except OSError as exc:
             messagebox.showerror("Mentési hiba", str(exc))
             return
@@ -1431,7 +1526,7 @@ class App(ttk.Frame):
         try:
             with open(path, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
             messagebox.showerror("Megnyitási hiba", str(exc))
             return
         # Érvényes JSON is lehet lista vagy szám: ilyenkor a .get() hívás
@@ -1446,6 +1541,9 @@ class App(ttk.Frame):
         except (KeyError, TypeError, ValueError, IndexError) as exc:
             messagebox.showerror("Hibás fájl", f"A fájl tartalma hibás: {exc}")
             return
+        if not self._can_replace_keymap():
+            return
+        self.device_synced = False
         self.keymap = keymap
         self.targets = targets
         self._refresh_all_cells()
@@ -1470,7 +1568,7 @@ class App(ttk.Frame):
         try:
             keymap, targets = _parse_keymap_file(
                 json.loads(DEFAULTS_PATH.read_text(encoding="utf-8")))
-        except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
             print(f"Figyelem: a {DEFAULTS_PATH.name} nem olvasható ({exc}); "
                   "üres kiosztással indulok.", file=sys.stderr)
             return

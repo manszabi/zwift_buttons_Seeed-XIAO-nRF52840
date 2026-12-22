@@ -216,4 +216,12 @@ struct __attribute__((packed)) KeymapConfigV3 {
   uint32_t crc;
 };
 
+// Méretváltozáskor új fájlverzió és betöltési út szükséges.
+static_assert(sizeof(KeyActionV3) == 8 && sizeof(KeymapConfigV3) == 396,
+              "A regi keymap formatuma megvaltozott");
+static_assert(sizeof(KeyAction) == 10 && sizeof(KeymapConfig) == 486,
+              "A 4-es keymap formatuma megvaltozott");
+static_assert(ZW_MAX_CONNECTIONS == 1 || ZW_MAX_CONNECTIONS == 2,
+              "Egy vagy ket BLE kapcsolat tamogatott");
+
 #endif  // ZWIFT_CONFIG_H

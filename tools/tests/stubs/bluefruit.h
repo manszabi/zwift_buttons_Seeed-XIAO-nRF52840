@@ -59,9 +59,11 @@ extern int g_batteryNotifyCount;
 // megnezi, ezert a stub is visszaadja; g_basBeginErr-rel hibat lehet szimulalni.
 extern uint32_t g_basBeginErr;
 struct BLEBas {
+  int failHandle = -1;
   uint32_t begin() { return g_basBeginErr; }
   bool write(uint8_t p) { g_batteryPercent = p; return true; }
   bool notify(uint16_t conn_hdl, uint8_t p) {
+    if (conn_hdl == failHandle) return false;
     if (conn_hdl < 8) g_batteryNotified[conn_hdl] = p;
     g_batteryNotifyCount++;
     return true;
@@ -89,7 +91,8 @@ inline bool notifyOk() {
 }
 
 struct BLEHidAdafruit {
-  void begin() {}
+  uint32_t beginError = 0;
+  uint32_t begin() { return beginError; }
   // A valodi API szerinti overload-keszlet: van conn_hdl nelkuli ("aktualis
   // kapcsolat") es conn_hdl-es ("tobb kapcsolat") valtozat is.
   bool keyboardReport(uint8_t mod, uint8_t* keys) {
@@ -170,13 +173,14 @@ struct PeriphStub {
 struct BluefruitStub {
   bool isConnected = true;   // visszafele kompatibilis kapcsolo a regi tesztekhez
   AdvStub Advertising; PeriphStub Periph;
-  void configPrphConn(int,int,int,int){} bool begin(int,int){ return true; } void setTxPower(int){}
+  bool beginOk = true;
+  void configPrphConn(int,int,int,int){} bool begin(int,int){ return beginOk; } void setTxPower(int){}
   void autoConnLed(bool){} void setName(const char*){}
   uint16_t connected() {
     if (!isConnected) return 0;
     uint16_t n = 0;
     for (int i = 0; i < 4; i++) if (g_conns[i].up) n++;
-    return n ? n : 1;   // ha a teszt nem allitott be kapcsolatot, 1-nek szamit
+    return n;
   }
   bool connected(uint16_t h) { return isConnected && h < 4 && g_conns[h].up; }
   BLEConnection* Connection(uint16_t h) {

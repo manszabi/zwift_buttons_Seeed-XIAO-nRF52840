@@ -35,13 +35,15 @@ run() {  # run <nev> <parancs...>
 }
 
 echo "== fordítás =="
-for src in firmware_test:firmware_test bridge:bridge single_conn:single_conn; do
-  name="${src%%:*}"
+for name in firmware_test bridge single_conn; do
   printf '%-34s' "g++ $name.cpp"
   if out=$(g++ $CXXFLAGS -o "$name" "$name.cpp" 2>&1); then echo "OK"; else
     echo "HIBA"; echo "$out" | head -20; fail=1
   fi
 done
+
+# Sikertelen fordítás után a korábbi bináris félrevezető eredményt adna.
+if [ "$fail" -ne 0 ]; then exit 1; fi
 
 echo
 echo "== tesztek =="

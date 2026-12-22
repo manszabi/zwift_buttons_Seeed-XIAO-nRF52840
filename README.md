@@ -91,6 +91,10 @@ parancsok (`Win+Alt+R`, `Alt+Tab`, `Win+Alt+G`), amiknek telefonon nincs
 értelmük, ezért **gyárilag csak a Windows PC-re** mennek. Az egyedi célok a
 [konfiguráló programban](tools/README.md) állíthatók.
 
+Amíg nincs PC vagy telefon hozzárendelve, **minden parancs minden csatlakozott
+eszközre eljut**. Amint legalább az egyik hozzárendelés megvan, csak a
+hozzárendelt eszközök kaphatnak parancsot a célbeállítások szerint.
+
 ### Üzemmód váltás
 
 A **Gomb 4 dupla kattintásával** (double-click) válthatsz az üzemmódok között:
@@ -192,10 +196,12 @@ Részletek és a soros protokoll leírása: [`tools/README.md`](tools/README.md)
 
 ## 🧪 Tesztek
 
-A firmware **valódi hardveren ellenőrzött**: Windows PC és telefon egyidejű
-kapcsolattal, a telefon hangasszisztensének indításával együtt.
+A korábbi firmware-t Windows PC és telefon egyidejű kapcsolatával, a telefon
+hangasszisztensének indításával együtt is kipróbálták. Új firmware-nél a
+[hardveres ellenőrzőlista](tools/tests/README.md#hardveres-ellenőrzés) segít
+megismételni a próbát.
 
-Emellett a repóban van egy **hardver nélkül futtatható tesztkészlet**, ami a
+A **hardver nélkül futtatható tesztkészlet** a
 valódi firmware-kódot és a valódi konfiguráló programot vizsgálja:
 
 ```bash
@@ -242,6 +248,8 @@ Az Arduino IDE **Library Manager**-ében telepítsd:
 > régebbi verziót rögzítettél.
 
 A többi könyvtár a board csomaggal együtt települ.
+Az automatikus fordítás a Seeed nRF52 Boards 1.1.13, OneButton 2.6.2,
+TickTwo 4.4.0 és adafruit-nrfutil 0.5.3.post16 verziókat használja.
 
 ---
 
@@ -273,8 +281,9 @@ A többi könyvtár a board csomaggal együtt települ.
 
 Az eszköz a szabványos BLE **Battery Service**-en (0x180F) jelenti a
 töltöttséget, így a Windows a Bluetooth-eszközök listájában, az iPhone pedig az
-Elemek („Batteries") widgetben mutatja. Percenként mérünk; értesítést csak akkor
-küldünk, ha a százalék megváltozott, illetve egyszer minden új kapcsolatnak.
+Elemek („Batteries”) widgetben mutatja. A firmware percenként mér. Az új
+kapcsolatoknak és a százalék változásakor külön-külön küld értesítést. Sikertelen küldés után a következő mérésnél
+az érintett kapcsolat újra sorra kerül.
 
 A mérés a P0.31-en, 1 MΩ / 510 kΩ osztón át történik. Ennek az osztónak a
 forrásellenállása 338 kΩ, amihez az [nRF52840 Product Specification][ps] 41.

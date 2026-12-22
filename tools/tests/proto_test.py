@@ -108,3 +108,59 @@ for m in data["modes"]:
         for k in ("click","double","long"):
             g.Action.from_dict(b[k]); n += 1
 print("default_keymap.json ok ->", n, "bejegyzes")
+
+# A darabszám önmagában nem igazolja, hogy minden cella pontosan egyszer jött.
+class DamagedReply(FakeSerial):
+    def __init__(self, change):
+        super().__init__()
+        self.change = change
+
+    def write(self, data):
+        super().write(data)
+        self.change(self.out)
+
+
+def must_reject(operation):
+    try:
+        operation()
+    except g.DeviceError:
+        return
+    raise AssertionError("A hibás válasz érvényesnek látszott")
+
+
+for change in (
+    lambda rows: rows.__setitem__(1, rows[2]),
+    lambda rows: rows.__setitem__(1, "MAP -1 0 0 1 0 4 0 60 0 0"),
+    lambda rows: rows.__setitem__(1, "MAP 0 0 0 1 0 4 0 60 0"),
+    lambda rows: rows.__setitem__(1, "MAP 0 0 0 1 0 256 0 60 0 0"),
+    lambda rows: rows.pop(-2),
+    lambda rows: rows.__setitem__(-2, "TARGET 2 0"),
+    lambda rows: rows.__setitem__(-2, "TARGET 1 1"),
+):
+    link.ser = DamagedReply(change)
+    must_reject(link.read_config)
+
+link.ser = DamagedReply(lambda rows: rows.__setitem__(slice(None), ["SLOT 0 0 -", "END"]))
+must_reject(link.read_peers)
+link.ser = DamagedReply(lambda rows: rows.__setitem__(slice(None), ["OK"]))
+must_reject(link.save_to_flash)
+print("Sérült soros válaszok elutasítva")
+
+link.ser = ErrSerial()
+try:
+    link.save_to_flash()
+    raise AssertionError("Elveszett az explicit hibaválasz")
+except g.DeviceRejected as exc:
+    assert "bizonytalan" not in str(exc)
+
+
+class SplitReply(FakeSerial):
+    def write(self, data):
+        self.out = [b"OK", b" SAVED\r\n"]
+
+    def readline(self):
+        return self.out.pop(0)
+
+
+link.ser = SplitReply()
+assert link.save_to_flash() == "OK SAVED"
