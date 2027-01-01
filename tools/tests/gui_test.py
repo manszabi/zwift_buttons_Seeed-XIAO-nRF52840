@@ -60,6 +60,8 @@ check(act.type == ACT_KEY and act.code == 0x15, "az 'r' HID kodja 0x15 (kapott 0
 check(act.modifier == (MOD_LCTRL | MOD_LSHIFT),
       "Ctrl+Shift felvéve (kapott 0x%02X)" % act.modifier)
 check(act.label() == "Ctrl+Shift+R", "felirat: %r" % act.label())
+check(d.capture.cget("text") == "Ctrl+Shift+R",
+      "a felvevo mezoben is latszik: %r" % d.capture.cget("text"))
 
 print("\n[5] Felvetel utan a modosito-pipak is frissulnek")
 check(d.mod_vars[MOD_LCTRL].get() == 1 and d.mod_vars[MOD_LALT].get() == 0,
@@ -496,7 +498,8 @@ check(alt_tab.target == TARGET_PC, "es tovabbra is csak a PC-re megy")
 print("\n[34] Eddig fedetlen fooablak-utak")
 # refresh_ports hamis portlistaval
 class FakePort:
-    def __init__(s, dev, desc, man=None): s.device, s.description, s.manufacturer = dev, desc, man
+    def __init__(s, dev, desc, man=None, vid=None):
+        s.device, s.description, s.manufacturer, s.vid = dev, desc, man, vid
 g.list_ports = types.SimpleNamespace(comports=lambda: [
     FakePort("/dev/ttyS0", "soros port"),
     FakePort("/dev/ttyACM0", "XIAO nRF52840", "Seeed")])
@@ -504,6 +507,15 @@ app.refresh_ports(); root.update()
 check(len(app.port_combo["values"]) == 2, "ket port listazva")
 check(app._ports[app.port_combo.current()] == "/dev/ttyACM0",
       "az eszkozre utalo portot valasztja elore")
+# Windowson a leirasbol nem latszik, hogy ez az eszkoz: a gyarto-azonosito dont
+g.list_ports = types.SimpleNamespace(comports=lambda: [
+    FakePort("COM1", "Communications Port (COM1)", "(Standard port types)"),
+    FakePort("COM5", "USB Serial Device (COM5)", "Microsoft", 0x2341),
+    FakePort("COM7", "USB Serial Device (COM7)", "Microsoft", 0x2886)])
+app.refresh_ports(); root.update()
+check(app._ports[app.port_combo.current()] == "COM7",
+      "Windowson az USB gyarto-azonosito alapjan (kapott: %s)"
+      % app._ports[app.port_combo.current()])
 g.list_ports = types.SimpleNamespace(comports=lambda: [])
 app.refresh_ports(); root.update()
 check(app.port_combo.get() == "", "ures lista eseten nincs kivalasztva semmi")
@@ -891,6 +903,239 @@ app.on_write_device()
 check(app.device_synced and not app.dirty, "sikeres küldés után egyezik az eszköz")
 app.on_save_device()
 check(sent[-1] == "SAVE", "küldés után közvetlenül menthető a kiosztás")
+
+print("\n[53] A felvetel a billentyu HELYET veszi, a helyi kiosztastol fuggetlenul")
+import keyboard_layout as kl
+import hid_tables as ht
+
+
+class FakeUser32:
+    """A Windows ket billentyuzet-fuggvenye egy adott kiosztassal."""
+    def __init__(self, rows, signs):
+        self.vk = {first + i: signs.get(ch) or ord(ch.upper())
+                   for first, row in rows.items() for i, ch in enumerate(row)}
+        self.char = {self.vk[first + i]: ch
+                     for first, row in rows.items() for i, ch in enumerate(row)}
+    def GetKeyboardLayout(self, _thread): return 1
+    def MapVirtualKeyExW(self, value, kind, _hkl):
+        if kind == 0:
+            return next((scan for scan, vk in self.vk.items() if vk == value), 0)
+        if kind == 3:
+            return self.vk.get(value, 0)
+        ch = self.char.get(value, "\0")
+        # A Windows a betuket nagybetukent, az onallo ekezetet felso bittel jelzi.
+        return ord(ch.upper()) if ch.isascii() else ord(ch)
+
+
+US = FakeUser32({0x02: "1234567890-=", 0x10: "qwertyuiop[]", 0x1E: "asdfghjkl;'`",
+                 0x2B: "\\zxcvbnm,./", 0x56: "<"},
+                {"-": 0xBD, "=": 0xBB, "[": 0xDB, "]": 0xDD, ";": 0xBA, "'": 0xDE,
+                 "`": 0xC0, "\\": 0xDC, ",": 0xBC, ".": 0xBE, "/": 0xBF, "<": 0xE2})
+US.char[0xE2] = "\\"                      # az amerikai kiosztasban ez is „\”
+HU = FakeUser32({0x02: "123456789öüó", 0x10: "qwertzuiopőú", 0x1E: "asdfghjkléá0",
+                 0x2B: "űyxcvbnm,.-", 0x56: "í"},
+                {"ö": 0x30, "ü": 0xBF, "ó": 0xBB, "ő": 0xDB, "ú": 0xDD, "é": 0xBA,
+                 "á": 0xDE, "0": 0xC0, "ű": 0xDC, ",": 0xBC, ".": 0xBE, "-": 0xBD,
+                 "í": 0xE2})
+
+
+def key(keysym, keycode=0, state=0, time=0):
+    return types.SimpleNamespace(keysym=keysym, keycode=keycode, state=state, time=time)
+
+
+check(len(set(ht.SCANCODE_TO_HID.values())) == len(ht.SCANCODE_TO_HID) == 48
+      and all(c in ht.KEY_NAMES for c in ht.SCANCODE_TO_HID.values()),
+      "48 kulonbozo billentyu, mindegyiknek van neve")
+# A hely szerinti tabla az amerikai kiosztasnal ugyanazt adja, mint a nev szerinti.
+us_names = {"-": "minus", "=": "equal", "[": "bracketleft", "]": "bracketright",
+            ";": "semicolon", "'": "apostrophe", "`": "grave", "\\": "backslash",
+            ",": "comma", ".": "period", "/": "slash"}
+wrong = [ch for scan, vk in US.vk.items() for ch in [US.char[vk]] if scan != 0x56
+         and ht.SCANCODE_TO_HID[scan] != ht.keysym_to_hid(us_names.get(ch, ch))]
+check(not wrong, "amerikai kiosztasnal egyezik a nev szerinti tablaval (elter: %s)" % wrong)
+
+real_user32 = kl._user32
+try:
+    for name, layout in (("amerikai", US), ("magyar", HU)):
+        kl._user32 = layout
+        wrong = [scan for scan, vk in layout.vk.items()
+                 if kl.event_to_hid(key("valami", vk)) != ht.SCANCODE_TO_HID[scan]]
+        check(not wrong, "Windows, %s kiosztas: mind a 48 billentyu a helyen (rossz: %s)"
+              % (name, wrong))
+    kl._user32 = HU
+    check(kl.event_to_hid(key("z", ord("Z"))) == 0x1C, "a magyar Z az amerikai Y helyen van")
+    check(kl.event_to_hid(key("1", 0x61)) == 0x59 and kl.event_to_hid(key("plus", 0x6B)) == 0x57,
+          "a numerikus 1 es + nem a felso sori")
+    check(kl.event_to_hid(key("Return", 0x0D, 0x40000)) == 0x58
+          and kl.event_to_hid(key("Return", 0x0D)) == 0x28, "a ket Enter megkulonboztetve")
+    check(kl.event_to_hid(key("F9", 0x78)) == 0x42 and kl.event_to_hid(key("Down", 0x28)) == 0x51,
+          "F9 es a Le nyil nev szerint")
+
+    print("\n[54] A nevek Windowson a helyi kiosztas szerintiek")
+    check(kl.refresh_key_names(), "a magyar kiosztas mas neveket ad")
+    check([ht.KEY_NAMES[c] for c in (0x1C, 0x1D, 0x27, 0x33, 0x35, 0x38, 0x64)]
+          == ["Z", "Y", "Ö", "É", "0", "- (kötőjel)", "Í"],
+          "Z, Y, Ö, É, 0, -, Í a helyukon")
+    check(not kl.refresh_key_names(), "valtozatlan kiosztasnal nincs mit frissiteni")
+    d = g.ActionDialog(root, "t", g.Action(), event=EV_CLICK)
+    d.wait_visibility(); root.update()
+    d._on_key_press(key("z", ord("Z"))); root.update()
+    check(d._build_action().code == 0x1C and d.capture.cget("text") == "Z"
+          and d.key_combo.get() == "Z", "a szerkeszto is Z-t mutat: %r" % d.key_combo.get())
+    d._on_cancel()
+    kl._user32 = US
+    app.keymap[0][0][0] = g.Action(ACT_KEY, 0, 0x1C)
+    g.ActionDialog, app.master.wait_window = StubDialog, lambda w: None
+    app.edit_cell(0, 0, 1); root.update()
+    g.ActionDialog, app.master.wait_window = real_dialog, real_wait
+    check(app.cells[(0, 0, 0)].cget("text").startswith("Y "),
+          "kiosztasvaltas utan a cellak is frissulnek: %r" % app.cells[(0, 0, 0)].cget("text"))
+    check(ht.KEY_NAMES == kl._US_KEY_NAMES, "amerikai kiosztasnal az eredeti nevek vannak")
+finally:
+    kl._user32 = real_user32
+
+if sys.platform.startswith("linux"):
+    check(kl.event_to_hid(key("z", 0x15 + 8)) == 0x1C
+          and kl.event_to_hid(key("eacute", 0x27 + 8)) == 0x33,
+          "Linuxon is a hely szamit (Z es É magyar kiosztassal)")
+    check(kl.event_to_hid(key("KP_Add", 86)) == 0x57, "a numerikus + Linuxon nev szerint")
+
+print("\n[55] Modositok a felvetelnel")
+def record(*steps):
+    """Lepesek: '+Shift_R' = lenyom, '-Shift_R' = elenged; az ido lepesenkent 100 ms."""
+    d._clear_key()
+    for i, step in enumerate(steps):
+        sym, _, ms = step[1:].partition("@")
+        ev = key(sym, ord(sym.upper()) if len(sym) == 1 else 0, state[0], int(ms or 1000 + 100 * i))
+        (d._on_key_press if step[0] == "+" else d._on_key_release)(ev)
+    return d._build_action().label()
+state = [0]
+d = g.ActionDialog(root, "t", g.Action(), event=EV_CLICK)
+d.wait_visibility(); root.update()
+try:
+    kl._user32 = US
+    check(record("+Shift_R", "+r", "-r", "-Shift_L") == "R-Shift+R", "jobb Shift+R")
+    got = record("+r", "-r")
+    check(got == "R", "a jobb Shift nem ragad be a kovetkezo felvetelbe: %r" % got)
+    state[0] = 0x0004
+    got = record("+Control_R", "+r", "-r", "-Control_R")
+    check(got == "R-Ctrl+R", "a jobb Ctrl melle nem kerul bal: %r" % got)
+    state[0] = 0x20004
+    got = record("+Control_L@5000", "+Alt_R@5000", "+v", "-v", "-Control_L", "-Alt_R")
+    check(got == "AltGr+V", "az AltGr al-Ctrl-je kimarad: %r" % got)
+    got = record("+Control_L@5000", "+Alt_R@5900", "+v", "-v", "-Alt_R", "-Control_L")
+    check(got == "Ctrl+AltGr+V", "a valodi Ctrl megmarad: %r" % got)
+    state[0] = 0x0005
+    check(record("+r") == "Ctrl+Shift+R", "a mezon kivul lenyomott modosito is szamit")
+    state[0] = 0
+    d._clear_key()
+    d._on_key_press(key("Shift_L")); d._on_key_press(key("Control_L")); root.update()
+    check(d.capture.cget("text") == "Ctrl+Shift+…",
+          "a nyomva tartott modositok latszanak: %r" % d.capture.cget("text"))
+    d._on_key_release(key("Shift_L")); d._on_key_release(key("Control_L")); root.update()
+    check(d.capture.cget("text") == "", "elengedve eltunnek")
+    record("+Control_L", "+r", "-r", "-Control_L")
+    d._on_key_press(key("XF86AudioMute", 0xAD)); root.update()
+    check("nem vehető fel" in d.capture.cget("text") and d._build_action().label() == "Ctrl+R",
+          "ismeretlen billentyunel szol, es a beallitas marad: %r" % d.capture.cget("text"))
+finally:
+    kl._user32 = real_user32
+d._on_cancel()
+
+print("\n[56] Begepelt szamok a szerkesztoben")
+def typed(spin, text):
+    spin.delete(0, "end"); spin.insert(0, text)
+    spin.focus_force(); root.update()
+    spin.event_generate("<KeyRelease-0>"); root.update()
+d = g.ActionDialog(root, "t", g.Action(ACT_KEY, 0, 0x28), event=EV_CLICK)
+d.wait_visibility(); root.update()
+typed(d.hold_spin, "1000")
+check(d.repeat_check.instate(["!disabled"]), "begepelt hossz utan az ismetles bekapcsolhato")
+d.repeat_check.invoke(); root.update()
+check("1000 ms-ig" in d.preview.cget("text") and "ismétlő" in d.preview.cget("text"),
+      "az elonezet koveti: %r" % d.preview.cget("text"))
+typed(d.hold_spin, "")
+typed(d.hold_spin, "500")
+check(d._build_action().hold_ms == 500 and d._build_action().repeat,
+      "az atmenetileg ures mezo nem kapcsolja ki az ismetlest")
+typed(d.repeat_spin, "250")
+check("250 ms" in d.preview.cget("text"), "a begepelt ismetlesi ido is latszik")
+typed(d.hold_spin, "0")
+check(not d._build_action().repeat and d.repeat_check.instate(["disabled"]),
+      "0 hossznal viszont nincs ismetles")
+d._on_cancel()
+
+print("\n[57] A szerkeszto nem irja at csendben, amit nem ismer, es kifer a kepernyore")
+d = g.ActionDialog(root, "t", g.Action(ACT_KEY, 0, 0x87, 3, 5000), event=EV_LONG)
+d.wait_visibility(); root.update()
+check(d.key_combo.get() == "0x87", "a listaban nem szereplo kod is latszik: %r" % d.key_combo.get())
+d._on_ok()
+check(d.result.code == 0x87 and d.result.repeat_ms == 5000,
+      "OK utan is megmarad a kod es az 5000 ms (kapott: 0x%02X, %d)"
+      % (d.result.code, d.result.repeat_ms))
+for ev in (EV_CLICK, EV_LONG):
+    d = g.ActionDialog(root, "t", g.Action(ACT_KEY, 0, 0x28), event=ev)
+    d.wait_visibility(); root.update()
+    # 1280x720 (ennyi marad a 1920x1080-bol 150%-os nagyitasnal), cimsorral es talcaval
+    check(d.winfo_reqheight() <= 650 and d.winfo_reqwidth() <= 1280,
+          "%s: %dx%d" % (ht.EVENT_NAMES[ev], d.winfo_reqwidth(), d.winfo_reqheight()))
+    d._on_cancel()
+
+print("\n[58] Ami csak az eszkoz RAM-jaban van, nem vesz el szo nelkul")
+class RamLink(RecordingLink):
+    def __init__(self):
+        super().__init__(); self.up = True; self.fail = False
+    @property
+    def connected(self): return self.up
+    def close(self): self.up = False
+    def command(self, cmd, timeout=2.0):
+        if cmd == "SAVE" and self.fail: raise g.DeviceError("nem ment")
+        return super().command(cmd, timeout)
+    def read_config(self, timeout=6.0): return g.empty_keymap(), g.default_targets()
+asked = []
+def device(answer, sent_to_device=True):
+    """Uj kapcsolat, rajta elkuldott, de el nem mentett kiosztassal."""
+    asked.clear(); closed.clear()
+    app.link, app.dirty, app.device_unsaved = RamLink(), False, False
+    app.keymap, app.targets = g.empty_keymap(), g.default_targets()
+    g.messagebox.askyesnocancel = lambda t, m, **k: asked.append(m) or answer
+    g.messagebox.askokcancel = lambda t, m, **k: asked.append(m) or bool(answer)
+    if sent_to_device: app.on_write_device()
+    sent.clear()
+    return app.link
+link = device(True, sent_to_device=False); app.toggle_connection()
+check(not asked and not link.up, "ha nem kuldtunk semmit, a bontas nem kerdez")
+link = device(None); app.toggle_connection()
+check(len(asked) == 1 and link.up and not sent, "bontas: Mégse -> a kapcsolat marad")
+link = device(True); app.toggle_connection()
+check(sent == ["SAVE"] and not link.up, "bontas: Igen -> ment, aztan bont")
+link = device(True); link.fail = True; app.toggle_connection()
+check(link.up and app.device_unsaved, "sikertelen mentesnel nem bont")
+link = device(False); app.toggle_connection(); app.on_close()
+check(len(asked) == 1 and not sent and closed, "Nem -> mentes nelkul bont, kilepeskor sem kerdez ujra")
+link = device(True); app.on_close()
+check(sent == ["SAVE"] and closed, "kilepes: Igen -> ment, aztan bezar")
+link = device(None); app.on_close()
+check(not closed and link.up, "kilepes: Mégse -> nyitva marad")
+link = device(None); app.on_save_device(); asked.clear(); app.on_close()
+check(not asked and closed, "elmentett kiosztasnal nincs kerdes")
+link = device(None); link.close(); app.on_close()
+check(len(asked) == 1 and not closed, "megszakadt kapcsolatnal is figyelmeztet kilepeskor")
+link = device(None, sent_to_device=False)
+g.messagebox.askyesno = lambda *a, **k: True
+app.on_device_defaults()
+check(app.device_unsaved, "a gyari visszaallitas is csak a RAM-ban van")
+for changed in (False, True):
+    link = device(None, sent_to_device=False)
+    with patch.object(g, "PeersDialog", lambda *a: types.SimpleNamespace(changed=changed)), \
+            patch.object(app.master, "wait_window", lambda w: None):
+        app.on_peers()
+    check(app.device_unsaved == changed, "hozzarendeles (valtozott: %s)" % changed)
+pd = g.PeersDialog(root, FakeLink())
+pd.wait_visibility(); root.update()
+check(not pd.changed, "a hozzarendelo ablak megnyitasa nem valtoztatas")
+pd._clear(0); check(pd.changed, "a fiok torlese az")
+pd._close()
 
 root.destroy()
 print("\n" + ("HIBAK: %d" % len(fails) if fails else "MINDEN GUI TESZT SIKERES"))

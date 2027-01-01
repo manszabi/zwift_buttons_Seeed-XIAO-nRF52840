@@ -160,6 +160,7 @@ def _build_key_names():
     names.update({
         0x62: "Numpad 0",
         0x63: "Numpad .",
+        0x64: "Í / < (a bal Shift mellett)",
         0x65: "Menü (Application)",
     })
     for i in range(12):
@@ -167,8 +168,14 @@ def _build_key_names():
     return names
 
 
-# HID keycode -> emberi olvasható név
+# HID keycode -> emberi olvasható név. A kód egy billentyű HELYÉT jelöli, a nevek
+# az amerikai kiosztás szerintiek; Windowson a keyboard_layout.py a helyi
+# kiosztáshoz igazítja őket.
 KEY_NAMES = _build_key_names()
+
+# Jel -> magyarázattal bővített név: a magában álló „-” vagy „,” alig látszana.
+SIGN_NAMES = {KEY_NAMES[code][0]: KEY_NAMES[code]
+              for code in (0x2D, 0x2E, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38)}
 
 # A legördülő listában használt sorrend
 KEY_CHOICES = sorted(KEY_NAMES.items(), key=lambda kv: kv[0])
@@ -235,6 +242,36 @@ def _build_keysym_map():
 
 
 KEYSYM_TO_HID = _build_keysym_map()
+
+
+def _build_scancode_map():
+    """PC-s scan-kód -> HID keycode a karaktert író billentyűkre.
+
+    Mindkettő a billentyű helyét jelöli, a helyi kiosztástól függetlenül.
+    """
+    rows = {
+        0x02: (0x1E, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
+               0x2D, 0x2E),                                       # 1 … 0 - =
+        0x10: (0x14, 0x1A, 0x08, 0x15, 0x17, 0x1C, 0x18, 0x0C, 0x12, 0x13,
+               0x2F, 0x30),                                       # Q … P [ ]
+        0x1E: (0x04, 0x16, 0x07, 0x09, 0x0A, 0x0B, 0x0D, 0x0E, 0x0F,
+               0x33, 0x34, 0x35),                                 # A … L ; ' `
+        0x2B: (0x31, 0x1D, 0x1B, 0x06, 0x19, 0x05, 0x11, 0x10,
+               0x36, 0x37, 0x38),                                 # \ Z … M , . /
+        0x56: (0x64,),                                            # a bal Shift mellett
+    }
+    return {first + i: code for first, codes in rows.items()
+            for i, code in enumerate(codes)}
+
+
+SCANCODE_TO_HID = _build_scancode_map()
+
+# A Windowson a Tkinter a numerikus billentyűket a főbillentyűzetével azonos néven
+# („7”, „plus”) jelenti; megkülönböztetni csak a virtuális kódjukról lehet őket.
+WIN_NUMPAD_VK_TO_HID = {
+    0x60: 0x62, 0x6A: 0x55, 0x6B: 0x57, 0x6D: 0x56, 0x6E: 0x63, 0x6F: 0x54,
+}
+WIN_NUMPAD_VK_TO_HID.update({0x61 + i: 0x59 + i for i in range(9)})
 
 # Módosító billentyűk keysym -> módosító bit
 MODIFIER_KEYSYMS = {
