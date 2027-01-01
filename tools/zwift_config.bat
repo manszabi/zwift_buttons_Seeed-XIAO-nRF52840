@@ -16,7 +16,7 @@ rem ---------------------------------------------------------------------------
 cd /d "%~dp0"
 
 echo ============================================================
-echo   Zwift Buttons - gomb-kiosztas konfigurala
+echo   Zwift Buttons - gomb-kiosztas konfiguralasa
 echo ============================================================
 echo.
 

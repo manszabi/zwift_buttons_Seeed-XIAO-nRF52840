@@ -396,10 +396,20 @@ static void updateBattery(bool force) {
 static uint8_t gattChangedTries[ZW_MAX_CONNECTIONS];
 static unsigned long gattChangedDue[ZW_MAX_CONNECTIONS];
 
+// Felengedés-tartozás: melyik kapcsolatra nem sikerült kiküldeni a felengedést.
+// Ezeket a főciklus addig küldi újra, amíg sikerül vagy a kapcsolat megszűnik
+// (lásd updateOwedReleases). Az indexelés itt is a connHandles-é.
+#define ZW_OWED_KEY      0x01  // billentyű-felengedés
+#define ZW_OWED_CONSUMER 0x02  // média-felengedés
+static uint8_t owedRelease[ZW_MAX_CONNECTIONS];
+static unsigned long owedReleaseDue[ZW_MAX_CONNECTIONS];
+
 static void clearConnTasks(uint8_t slot) {
   gattChangedTries[slot] = 0;
   batterySent[slot] = 0xFF;
   batteryAnnounce[slot] = false;
+  // Bontáskor a host magától elenged mindent, tehát nem maradt tartozás.
+  owedRelease[slot] = 0;
 }
 
 // Az alkalmazás saját attribútumainak első handle-je: a SoftDevice a GAP és a
@@ -650,6 +660,7 @@ void loop() {
   // után is kimegy a felengedés, mielőtt a következő ismétlés elindulna.
   updateRepeatTap();
   updateBurst();
+  updateOwedReleases();
   updateButtons();
   handleSerial();
   pruneLostTargets();
@@ -667,7 +678,7 @@ void loop() {
   }
 
   if (elozoUzemmod != jelenlegiUzemmod) {
-    Serial.println("A jelenlegiUzemmod erteke megvaltozott.");
+    if (debugSerial) Serial.println("A jelenlegiUzemmod erteke megvaltozott.");
     if (jelenlegiUzemmod == normalUzemmod) saveUzemmod(CONTENTNormal);
     else if (jelenlegiUzemmod == versenyEdzesUzemmod) saveUzemmod(CONTENTVerseny);
     else if (jelenlegiUzemmod == mediaVezerloUzemmod) saveUzemmod(CONTENTMedia);
@@ -855,7 +866,13 @@ uzemmod readStoredMode() {
 }
 
 void saveUzemmod(const char* content) {
-  if (writeFileAtomic(FILENAME, FILENAMETMP, content, strlen(content))) {
+  const bool saved = writeFileAtomic(FILENAME, FILENAMETMP, content, strlen(content));
+  // Kéretlenül csak debug módban írunk a soros portra. Az USB CDC write()
+  // nyitott, de nem olvasott portnál — ha a 256 bájtos puffer megtelt — addig
+  // vár, amíg a PC ki nem olvassa: az üzemmódváltás megállítaná a főciklust, és
+  // a hardveres watchdog újraindítaná az eszközt.
+  if (!debugSerial) return;
+  if (saved) {
     Serial.print("Uzemmod elmentve: ");
     Serial.println(content);
   } else {
@@ -936,7 +953,17 @@ void updateLeds() {
 }
 
 void updateButtons() {
-  for (uint8_t i = 0; i < ZW_NUM_BUTTONS; i++) buttons[i]->tick();
+  for (uint8_t i = 0; i < ZW_NUM_BUTTONS; i++) {
+    buttons[i]->tick();
+    // Az induláskor nyomott gomb jelölését a gomb első eseménye törli. Ha
+    // viszont a gombot még a OneButton pergésmentesítési ideje (50 ms) előtt
+    // elengedik — az ébresztő gombnyomásnál ez a szokásos eset —, esemény nem
+    // jön: a jelölés ottmaradna, és az első valódi gombnyomást nyelné el.
+    if ((stuckButtons & (1 << i)) && buttons[i]->isIdle()
+        && digitalRead(BUTTON_PIN[BUTTON_PIN_INDEX[i]]) == HIGH) {
+      stuckButtons &= (uint8_t)~(1 << i);
+    }
+  }
 }
 
 void startAdv(void) {
@@ -1155,7 +1182,10 @@ static void migrateKeymapV3(const KeymapConfigV3& old) {
         dst.type = src.type;
         dst.modifier = src.modifier;
         dst.code = src.code;
-        dst.repeat = src.repeat;
+        // Rövid/dupla nyomásnál a régi firmware az ismétlés bitjeit eltárolta,
+        // de sosem használta; ma küldési hossz nélkül érvénytelenek, és a
+        // konfiguráló program a teljes beolvasást utasítaná el miattuk.
+        dst.repeat = (e == EV_LONG) ? src.repeat : 0;
         dst.target = src.target;
         dst.repeatMs = src.repeatMs;
         dst.holdMs = 0;
@@ -1339,33 +1369,80 @@ static bool hidSameAsHeld(bool consumer, uint8_t modifier, uint16_t code,
 // Egy elveszett felengedés a hostnál BERAGADT billentyű, ezért újrapróbáljuk.
 // A SoftDevice-nak elfogyhatnak a szabad küldési pufferei, és a Bluefruit
 // ilyenkor egyszerűen eldobja a jelentést: a BLECharacteristic::notify() nem
-// sorol be és nem próbálkozik újra, csak false-szal tér vissza. Korlátos
-// számú próbálkozás után feladjuk, hogy egy néma kapcsolat ne bénítsa meg az
-// eszközt (a kapcsolat bontását a pruneLostTargets amúgy is észreveszi).
+// sorol be és nem próbálkozik újra, csak (legfeljebb 100 ms várakozás után)
+// false-szal tér vissza.
+//
+// Két eset van:
+//   - az ismétlések KÖZTI felengedést ennyiszer próbáljuk újra, utána az
+//     ismétlést lezárjuk, hogy egy néma kapcsolat ne bénítsa meg az eszközt;
+//   - a ZÁRÓ felengedést soha nem adjuk fel: tartozásként jegyezzük fel, és a
+//     főciklus küldi újra (updateOwedReleases).
 static uint8_t releaseRetries = 0;
 static const uint8_t releaseMaxRetries = 20;
 
-// A felengedés kiküldése pontosan azokra a kapcsolatokra, amikre a lenyomás
-// ment. keepModifier != 0 esetén csak maga a billentyű engedődik fel, a
-// módosító nyomva marad (ez kell az Alt+Tab ablakváltáshoz).
-// false = legalább egy célpont nem kapta meg.
-static bool hidSendRelease(uint8_t keepModifier) {
-  bool allOk = true;
-  for (uint8_t i = 0; i < pressedTargetCount; i++) {
-    uint16_t h = pressedTargets[i];
-    // A bontott kapcsolatnak nincs mit felengedni: az a billentyű a hostnál is
-    // felszabadul, amikor az eszköz eltűnik.
-    if (!Bluefruit.connected(h)) continue;
-    if (keepModifier) {
-      uint8_t none[6] = { HID_KEY_NONE, HID_KEY_NONE, HID_KEY_NONE,
-                          HID_KEY_NONE, HID_KEY_NONE, HID_KEY_NONE };
-      if (!blehid.keyboardReport(h, keepModifier, none)) allOk = false;
+// Hányadik helyen van a kapcsolat a connHandles-ben (-1 = már nincs ott).
+static int8_t connIndexOf(uint16_t h) {
+  for (uint8_t i = 0; i < ZW_MAX_CONNECTIONS; i++) {
+    if (connHandles[i] == h) return (int8_t)i;
+  }
+  return -1;
+}
+
+// Az elbukott felengedés feljegyzése; a főciklus a következő körben küldi újra.
+static void oweRelease(uint16_t h, uint8_t what) {
+  const int8_t i = connIndexOf(h);
+  if (i < 0) return;
+  owedRelease[i] |= what;
+  owedReleaseDue[i] = millis();
+}
+
+// A HID jelentés a teljes állapotot írja le, ezért egy azonos fajtájú, sikeres
+// új lenyomás a korábbi felengedését is pótolja.
+static void settleRelease(uint16_t h, uint8_t what) {
+  const int8_t i = connIndexOf(h);
+  if (i >= 0) owedRelease[i] &= (uint8_t)~what;
+}
+
+// A tartozások rendezése, a főciklusból. Kapcsolatonként ritkítva próbálkozunk:
+// egy néma kapcsolaton minden kísérlet 100 ms-ig megállítja a főciklust.
+void updateOwedReleases() {
+  for (uint8_t i = 0; i < ZW_MAX_CONNECTIONS; i++) {
+    if (!owedRelease[i]) continue;
+    const uint16_t h = connHandles[i];
+    if (h == BLE_CONN_HANDLE_INVALID || !Bluefruit.connected(h)) {
+      owedRelease[i] = 0;
       continue;
     }
-    if (hasKeyPressed && !blehid.keyRelease(h)) allOk = false;
-    if (hasConsumerKeyPressed && !blehid.consumerKeyRelease(h)) allOk = false;
+    if ((long)(millis() - owedReleaseDue[i]) < 0) continue;
+    bool ok = true;
+    if (owedRelease[i] & ZW_OWED_KEY) {
+      ok = blehid.keyRelease(h);
+      if (ok) owedRelease[i] &= (uint8_t)~ZW_OWED_KEY;
+    }
+    if (ok && (owedRelease[i] & ZW_OWED_CONSUMER) && blehid.consumerKeyRelease(h)) {
+      owedRelease[i] &= (uint8_t)~ZW_OWED_CONSUMER;
+    }
+    if (owedRelease[i]) owedReleaseDue[i] = millis() + ZW_RELEASE_RETRY_MS;
   }
-  return allOk;
+}
+
+// A felengedés kiküldése egy olyan kapcsolatra, amire a lenyomás ment.
+// keepModifier != 0 esetén csak maga a billentyű engedődik fel, a módosító
+// nyomva marad (ez kell az Alt+Tab ablakváltáshoz).
+// A visszatérési érték az el NEM küldött felengedések maszkja (0 = rendben).
+static uint8_t hidSendRelease(uint16_t h, uint8_t keepModifier) {
+  // A bontott kapcsolatnak nincs mit felengedni: az a billentyű a hostnál is
+  // felszabadul, amikor az eszköz eltűnik.
+  if (!Bluefruit.connected(h)) return 0;
+  if (keepModifier) {
+    uint8_t none[6] = { HID_KEY_NONE, HID_KEY_NONE, HID_KEY_NONE,
+                        HID_KEY_NONE, HID_KEY_NONE, HID_KEY_NONE };
+    return blehid.keyboardReport(h, keepModifier, none) ? 0 : ZW_OWED_KEY;
+  }
+  uint8_t missed = 0;
+  if (hasKeyPressed && !blehid.keyRelease(h)) missed |= ZW_OWED_KEY;
+  if (hasConsumerKeyPressed && !blehid.consumerKeyRelease(h)) missed |= ZW_OWED_CONSUMER;
+  return missed;
 }
 
 // Az ismétlések közti felengedés: a billentyű felmegy, de a célpontok
@@ -1373,7 +1450,11 @@ static bool hidSendRelease(uint8_t keepModifier) {
 // felengedés (biztonsági háló elveszett értesítésre). Hold-mód esetén csak
 // maga a billentyű megy fel, a módosító nyomva marad.
 static bool hidTapRelease(uint8_t keepModifier) {
-  if (!hidSendRelease(keepModifier)) return false;
+  bool allOk = true;
+  for (uint8_t i = 0; i < pressedTargetCount; i++) {
+    if (hidSendRelease(pressedTargets[i], keepModifier)) allOk = false;
+  }
+  if (!allOk) return false;
   // Az Alt továbbra is a saját célpontjain van lenyomva. Átvételkor
   // vagy megszakításkor azokon is teljes felengedésnek kell kimennie.
   hasKeyPressed = keepModifier != 0;
@@ -1382,11 +1463,15 @@ static bool hidTapRelease(uint8_t keepModifier) {
   return true;
 }
 
-// Felengedés és felejtés: a nyilvántartás csak akkor ürül, ha a felengedés
-// tényleg kiment. Különben megmarad, és a főciklus a következő körben
-// újrapróbálja — így egy pillanatnyi torlódás nem hagy beragadt billentyűt.
+// Záró felengedés. Itt nem várunk és nem próbálkozunk újra: amelyik kapcsolatra
+// nem ment ki, annak a felengedésével tartozunk, és a főciklus pótolja. Így egy
+// pillanatnyi torlódás vagy egy hosszabb rádiós kiesés sem hagy beragadt
+// billentyűt, és a néma kapcsolat közben a többi eszköz parancsait sem tartja fel.
 static void hidReleaseAll() {
-  if (!hidSendRelease(0) && ++releaseRetries < releaseMaxRetries) return;
+  for (uint8_t i = 0; i < pressedTargetCount; i++) {
+    const uint8_t missed = hidSendRelease(pressedTargets[i], 0);
+    if (missed) oweRelease(pressedTargets[i], missed);
+  }
   pressedTargetCount = 0;
   hasKeyPressed = false;
   hasConsumerKeyPressed = false;
@@ -1414,12 +1499,7 @@ static bool hidPress(bool consumer, uint8_t modifier, uint16_t code, uint8_t mas
   // felengedetlen maradna a billentyű. Ugyanannak az ismétlése viszont nem
   // felengedés, hanem folytatás.
   const bool continuing = hidSameAsHeld(consumer, modifier, code, targets, n);
-  if (!continuing && hidHolding()) {
-    hidReleaseAll();
-    // Ha a felengedés nem ment ki, most nem küldünk újat: előbb a régit kell
-    // rendbe tenni, különben pont az a beragadt billentyű keletkezne.
-    if (hidHolding()) return false;
-  }
+  if (!continuing && hidHolding()) hidReleaseAll();
 
   // Csak azt jegyezzük fel célpontként, akihez a lenyomás tényleg kiment: egy
   // el sem küldött billentyűre később fölösleges felengedést küldenénk.
@@ -1436,6 +1516,7 @@ static bool hidPress(bool consumer, uint8_t modifier, uint16_t code, uint8_t mas
     // Ismétléskor a korábbi lenyomás akkor is érvényes, ha most csak
     // a másik host fogadott jelentést. A régi lista ilyenkor teljes.
     if (ok) {
+      settleRelease(targets[i], consumer ? ZW_OWED_CONSUMER : ZW_OWED_KEY);
       if (!continuing) pressedTargets[sent] = targets[i];
       sent++;
     }

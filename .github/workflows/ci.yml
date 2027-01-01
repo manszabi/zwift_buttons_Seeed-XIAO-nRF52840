@@ -8,12 +8,17 @@ on:
 permissions:
   contents: read
 
+# Ugyanarra az ágra érkező újabb push után a régi futás eredménye már nem érdekes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   # A teljes, hardver nélküli tesztkészlet (firmware stubok ellen, GUI, protokoll).
   tests:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Függőségek
         run: |
@@ -24,6 +29,29 @@ jobs:
       - name: Tesztek
         run: PYTHON=/usr/bin/python3 tools/tests/run_all.sh
 
+  # A konfiguráló programot többnyire Windowson használják, és a billentyű-
+  # felvétel a Windows függvényeire épül: ezt csak ott lehet ellenőrizni.
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    env:
+      PYTHONUTF8: "1"          # az ékezetes kiíráshoz
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Függőségek
+        run: python -m pip install -r tools/requirements.txt
+
+      - name: Felület
+        run: python tools/tests/gui_test.py
+
+      - name: Billentyű-felvétel valódi leütésekkel
+        run: python tools/tests/windows_keys_test.py
+
   # Fordítás a VALÓDI Seeed nRF52 board csomaggal. A tesztek stubok ellen
   # fordítanak; ez fogja meg, ha valami csak az eszköz fordítójával nem megy.
   firmware:
@@ -33,7 +61,7 @@ jobs:
       FQBN: Seeeduino:nrf52:xiaonRF52840
       SKETCH: zwift_buttons_Seeed_XIAO_nRF52840
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: arduino/setup-arduino-cli@v2
 
@@ -52,7 +80,7 @@ jobs:
           cp "$SKETCH.ino" zwift_config.h "build/$SKETCH/"
           arduino-cli compile -b "$FQBN" --warnings all --output-dir build/out "build/$SKETCH"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: firmware
           path: build/out/*.zip

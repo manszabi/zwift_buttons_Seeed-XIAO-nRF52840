@@ -20,17 +20,20 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-# A modul mellől importálunk (hid_tables.py), akkor is, ha máshonnan indítják.
+# A program mellől importálunk, akkor is, ha máshonnan indítják.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from hid_tables import (  # noqa: E402
     ACT_CONSUMER, ACT_KEY, ACT_MODE_NEXT, ACT_NONE, ACT_TYPE_COUNT, ACT_VIEW_CYCLE,
     CONSUMER_KEYS, CONSUMER_MAX_USAGE, DEFAULT_TARGETS, EVENT_KEYS, EVENT_NAMES, EV_LONG,
-    KEY_CHOICES, KEY_NAMES, MODE_NAMES, MODIFIERS, MODIFIER_KEYSYMS,
+    KEY_CHOICES, MODE_NAMES, MODIFIERS,
     HOLD_MS_MAX, HOLD_MS_MIN, REPEAT_ENABLED, REPEAT_HOLD_MOD, REPEAT_MASK,
     REPEAT_MIN_MS_RELEASE, REPEAT_RELEASE,
     SLOT_NAMES, TARGET_ALL, TARGET_CHOICES, TARGET_INHERIT, consumer_label,
-    key_label, keysym_to_hid, target_label, target_short,
+    key_label, modifier_label, target_label, target_short,
+)
+from keyboard_layout import (  # noqa: E402
+    HeldModifiers, event_to_hid, refresh_key_names,
 )
 
 try:
@@ -51,6 +54,11 @@ FILE_VERSION = 5
 NUM_SLOTS = 2
 # Ez a program legalább ilyen protokoll-verziójú firmware-t igényel.
 MIN_PROTO = 6
+# A Seeed USB gyártó-azonosítója. A Windows a portot csak „USB Serial Device”
+# néven, „Microsoft” gyártóval mutatja, a nevéről tehát nem ismerhető fel.
+SEEED_USB_VID = 0x2886
+# A szerkesztő ablakban ennél hosszabb ismétlési idő (ms) nem állítható be.
+REPEAT_MS_MAX = 2000
 
 
 # ---------------------------------------------------------------------------
@@ -626,13 +634,18 @@ class ActionDialog(tk.Toplevel):
         # nyomásnál viszont beállítható, hogy meddig menjen ki a parancs.
         self.is_long = (event == EV_LONG)
 
-        self._pressed_mods = set()
+        self._held_mods = HeldModifiers()
+        self._capture_note = ""
 
         self.type_var = tk.IntVar(value=action.type)
         self.key_var = tk.IntVar(value=action.code if action.type == ACT_KEY else 0)
-        # Az eszközön olyan média-kód is lehet, ami nincs a listánkban (pl. soros
-        # terminálból állították be). Ilyenkor a listát egészítjük ki, hogy a
-        # szerkesztés ne írja felül csendben az eredeti értéket.
+        # Az eszközön olyan kód is lehet, ami nincs a listánkban (pl. soros
+        # terminálból állították be). Ilyenkor a listát egészítjük ki: így az
+        # látszik, ami tényleg be van állítva, és a szerkesztés sem írja felül
+        # csendben az eredeti értéket.
+        self.key_codes = [code for code, _ in KEY_CHOICES]
+        if action.type == ACT_KEY and action.code not in self.key_codes:
+            self.key_codes.append(action.code)
         self.consumer_choices = list(CONSUMER_KEYS)
         if action.type == ACT_CONSUMER and action.code not in dict(CONSUMER_KEYS):
             self.consumer_choices.append((action.code, consumer_label(action.code)))
@@ -651,6 +664,8 @@ class ActionDialog(tk.Toplevel):
             or not (action.repeat & REPEAT_ENABLED) else 0)
         self.holdmod_var = tk.IntVar(value=1 if action.repeat & REPEAT_HOLD_MOD else 0)
         self.repeat_ms_var = tk.IntVar(value=action.repeat_ms or 60)
+        # Fájlból vagy terminálból hosszabb idő is jöhet: azt nem vágjuk le.
+        self.repeat_ms_max = max(REPEAT_MS_MAX, action.repeat_ms)
         self.hold_ms_var = tk.IntVar(value=action.hold_ms)
         self.action_target_var = tk.IntVar(value=action.target)
 
@@ -667,12 +682,17 @@ class ActionDialog(tk.Toplevel):
     # -- felépítés --
 
     def _build(self):
-        pad = {"padx": 8, "pady": 4}
         outer = ttk.Frame(self, padding=10)
         outer.pack(fill="both", expand=True)
+        # Két hasáb: minden egymás alatt egy laptop kijelzőjén (vagy nagyított
+        # Windows-felületen) nem férne ki, és épp az OK gomb lógna a képernyő alá.
+        left = ttk.Frame(outer)
+        left.grid(row=0, column=0, sticky="n")
+        right = ttk.Frame(outer)
+        right.grid(row=0, column=1, sticky="n", padx=(10, 0))
 
         # Művelet típusa
-        type_box = ttk.LabelFrame(outer, text="Művelet típusa", padding=8)
+        type_box = ttk.LabelFrame(left, text="Művelet típusa", padding=8)
         type_box.pack(fill="x")
         for value, text in (
             (ACT_NONE, "Nincs művelet"),
@@ -685,7 +705,7 @@ class ActionDialog(tk.Toplevel):
                             command=self._refresh_state).pack(anchor="w")
 
         # Billentyű
-        self.key_box = ttk.LabelFrame(outer, text="Billentyű", padding=8)
+        self.key_box = ttk.LabelFrame(left, text="Billentyű", padding=8)
         self.key_box.pack(fill="x", pady=(8, 0))
 
         ttk.Label(self.key_box,
@@ -709,7 +729,7 @@ class ActionDialog(tk.Toplevel):
         ttk.Label(self.key_box, text="vagy válaszd ki a listából:").grid(
             row=2, column=0, sticky="w", pady=(8, 2))
         self.key_combo = ttk.Combobox(self.key_box, state="readonly", width=24,
-                                      values=[KEY_NAMES[c] for c, _ in KEY_CHOICES])
+                                      values=[key_label(0, c) for c in self.key_codes])
         self.key_combo.grid(row=3, column=0, columnspan=2, sticky="we")
         self.key_combo.bind("<<ComboboxSelected>>", self._on_key_combo)
 
@@ -722,7 +742,7 @@ class ActionDialog(tk.Toplevel):
                 row=1 + i // 4, column=i % 4, sticky="w", padx=(0, 10))
 
         # Média billentyű
-        self.consumer_box = ttk.LabelFrame(outer, text="Média billentyű", padding=8)
+        self.consumer_box = ttk.LabelFrame(left, text="Média billentyű", padding=8)
         self.consumer_box.pack(fill="x", pady=(8, 0))
         self.consumer_combo = ttk.Combobox(
             self.consumer_box, state="readonly", width=32,
@@ -732,10 +752,10 @@ class ActionDialog(tk.Toplevel):
 
         # Küldés hossza és ismétlése
         self.repeat_box = ttk.LabelFrame(
-            outer,
+            right,
             text="Nyomva tartás" if self.is_long else "A parancs küldésének hossza",
             padding=8)
-        self.repeat_box.pack(fill="x", pady=(8, 0))
+        self.repeat_box.pack(fill="x")
 
         row = 0
         if not self.is_long:
@@ -745,6 +765,8 @@ class ActionDialog(tk.Toplevel):
                                          increment=50, width=8,
                                          textvariable=self.hold_ms_var,
                                          command=self._refresh_state)
+            # A `command` csak a nyilakra fut le, a begépelt számra nem.
+            self.hold_spin.bind("<KeyRelease>", lambda e: self._refresh_state())
             self.hold_spin.grid(row=row, column=1, sticky="w", padx=(8, 0))
             ttk.Label(self.repeat_box, foreground="#555555", wraplength=430,
                       text=("0 = a szokásos rövid impulzus. Ennél hosszabb küldés "
@@ -765,10 +787,11 @@ class ActionDialog(tk.Toplevel):
         self.repeat_check.grid(row=row, column=0, sticky="w")
         ttk.Label(self.repeat_box, text="Ismétlési idő (ms):").grid(
             row=row + 1, column=0, sticky="w", pady=(4, 0))
-        self.repeat_spin = ttk.Spinbox(self.repeat_box, from_=10, to=2000,
+        self.repeat_spin = ttk.Spinbox(self.repeat_box, from_=10, to=self.repeat_ms_max,
                                        increment=10, width=8,
                                        textvariable=self.repeat_ms_var,
                                        command=self._update_preview)
+        self.repeat_spin.bind("<KeyRelease>", lambda e: self._update_preview())
         self.repeat_spin.grid(row=row + 1, column=1, sticky="w", padx=(8, 0), pady=(4, 0))
         self.release_check = ttk.Checkbutton(
             self.repeat_box,
@@ -793,7 +816,7 @@ class ActionDialog(tk.Toplevel):
         # Cél-eszköz felülbírálás. Minden cellánál felkínáljuk; alapértelmezés az
         # üzemmódnál beállított célpont öröklése, így a beállítás csak akkor tér
         # el, ha a felhasználó szándékosan átállítja.
-        self.target_box = ttk.LabelFrame(outer, text="Cél eszköz", padding=8)
+        self.target_box = ttk.LabelFrame(right, text="Cél eszköz", padding=8)
         self.target_box.pack(fill="x", pady=(8, 0))
         choices = [(TARGET_INHERIT, "Az üzemmódnál beállított célpont")]
         choices += list(TARGET_CHOICES)
@@ -803,58 +826,50 @@ class ActionDialog(tk.Toplevel):
                             command=self._update_preview).pack(anchor="w")
         # Előnézet + gombok
         self.preview = ttk.Label(outer, text="", font=("TkDefaultFont", 10, "bold"))
-        self.preview.pack(anchor="w", pady=(10, 0))
+        self.preview.grid(row=1, column=0, columnspan=2, sticky="w", pady=(10, 0))
 
         buttons = ttk.Frame(outer)
-        buttons.pack(fill="x", pady=(10, 0))
+        buttons.grid(row=2, column=0, columnspan=2, sticky="e", pady=(10, 0))
         ttk.Button(buttons, text="Mégse", command=self._on_cancel).pack(side="right")
         ttk.Button(buttons, text="OK", command=self._on_ok).pack(side="right", padx=(0, 6))
-        del pad
 
     def _center_on(self, master):
-        try:
-            x = master.winfo_rootx() + (master.winfo_width() - self.winfo_width()) // 2
-            y = master.winfo_rooty() + (master.winfo_height() - self.winfo_height()) // 3
-            self.geometry(f"+{max(x, 0)}+{max(y, 0)}")
-        except tk.TclError:
-            pass
+        x = master.winfo_rootx() + (master.winfo_width() - self.winfo_width()) // 2
+        y = master.winfo_rooty() + (master.winfo_height() - self.winfo_height()) // 3
+        # Az alja se lógjon ki; a 70 a címsor és a tálca helye. A vroot több
+        # kijelzőnél az összes együtt, a bal oldali koordinátái negatívak.
+        bottom = self.winfo_vrooty() + self.winfo_vrootheight() - 70
+        x = max(x, self.winfo_vrootx())
+        y = max(min(y, bottom - self.winfo_height()), self.winfo_vrooty())
+        self.geometry(f"+{x}+{y}")
 
     # -- billentyű felvétel --
 
     def _on_focus_in(self, _event):
-        self._pressed_mods.clear()
+        self._held_mods.clear()
         self.capture.configure(highlightbackground="#2a7ade", bg="#eef6ff")
         self._update_preview()
 
     def _on_focus_out(self, _event):
-        self._pressed_mods.clear()
+        self._held_mods.clear()
+        self._capture_note = ""
         self.capture.configure(highlightbackground="#cccccc", bg="#ffffff")
         self._update_preview()
 
     def _on_key_press(self, event):
-        keysym = event.keysym
-        if keysym in MODIFIER_KEYSYMS:
-            self._pressed_mods.add(MODIFIER_KEYSYMS[keysym])
+        if self._held_mods.press(event):
+            self._show_held_mods()
+            return "break"
+
+        code = event_to_hid(event)
+        if code is None:
+            # Néma elutasítás után úgy tűnne, hogy a mező nem működik.
+            self._capture_note = "Ez a billentyű nem vehető fel –\nkeresd meg a listában."
             self._update_preview()
             return "break"
 
-        code = keysym_to_hid(keysym)
-        if code is None:
-            return "break"
-
-        modifier = 0
-        for bit in self._pressed_mods:
-            modifier |= bit
-        # Kiegészítés az eseményből (néhány rendszeren megbízhatóbb)
-        state = getattr(event, "state", 0)
-        if isinstance(state, int):
-            if state & 0x0001:
-                modifier |= 0x02  # Shift
-            if state & 0x0004:
-                modifier |= 0x01  # Ctrl
-            if state & 0x20000:
-                modifier |= 0x04  # Alt (Windows)
-
+        self._capture_note = ""
+        modifier = self._held_mods.mask(event.state)
         self.type_var.set(ACT_KEY)
         self.key_var.set(code)
         for bit, _name in MODIFIERS:
@@ -863,13 +878,18 @@ class ActionDialog(tk.Toplevel):
         return "break"
 
     def _on_key_release(self, event):
-        bit = MODIFIER_KEYSYMS.get(event.keysym)
-        if bit is not None:
-            self._pressed_mods.discard(bit)
-            self._update_preview()
+        # A kész kombináció a módosítók elengedése közben is látszódjon.
+        if self._held_mods.release(event) and self._capture_note.endswith("…"):
+            self._show_held_mods()
         return "break"
 
+    def _show_held_mods(self):
+        held = modifier_label(self._held_mods.mask())
+        self._capture_note = held + "+…" if held else ""
+        self._update_preview()
+
     def _clear_key(self):
+        self._capture_note = ""
         self.key_var.set(0)
         for bit, _name in MODIFIERS:
             self.mod_vars[bit].set(0)
@@ -880,7 +900,7 @@ class ActionDialog(tk.Toplevel):
         idx = self.key_combo.current()
         if idx >= 0:
             self.type_var.set(ACT_KEY)
-            self.key_var.set(KEY_CHOICES[idx][0])
+            self.key_var.set(self.key_codes[idx])
             self._refresh_state()
 
     def _on_consumer_combo(self, _event):
@@ -893,13 +913,16 @@ class ActionDialog(tk.Toplevel):
     # -- állapot --
 
     def _hold_ms(self):
-        """A beállított küldési hossz, a firmware határaira igazítva."""
+        """A beállított küldési hossz, a firmware határaira igazítva.
+
+        None, ha a mező épp üres vagy nem szám: gépelés közben ez átmeneti.
+        """
         if self.is_long:
             return 0
         try:
             value = int(self.hold_ms_var.get())
         except (tk.TclError, ValueError):
-            return 0
+            return None
         if value <= 0:
             return 0
         return min(max(value, HOLD_MS_MIN), HOLD_MS_MAX)
@@ -926,9 +949,7 @@ class ActionDialog(tk.Toplevel):
         # felhasználó lenyom egy billentyűt vagy választ a listából, az magától
         # átállítja a művelet típusát. (Letiltva a felvevő mező meg sem kapná a
         # billentyű-eseményeket, ami épp a fő használati módot törné el.)
-        code = self.key_var.get()
-        index = next((i for i, (c, _) in enumerate(KEY_CHOICES) if c == code), 0)
-        self.key_combo.current(index)
+        self.key_combo.current(self.key_codes.index(self.key_var.get()))
 
         code = self.consumer_var.get()
         index = next((i for i, (c, _) in enumerate(self.consumer_choices)
@@ -947,9 +968,9 @@ class ActionDialog(tk.Toplevel):
         # Rövid/dupla nyomásnál az ismétlésnek csak akkor van értelme, ha a
         # küldés tart is valameddig: egy pillanatnyi impulzus alatt nincs mit
         # ismételni. A firmware ugyanezt a beállítást vissza is utasítja.
-        timed = self.is_long or self._hold_ms() > 0
-        can_repeat = sends_something and timed
-        if not can_repeat:
+        hold_ms = self._hold_ms()
+        can_repeat = sends_something and (self.is_long or bool(hold_ms))
+        if hold_ms == 0 and not can_repeat:
             self.repeat_var.set(0)
         # Enélkül a kapcsoló bekattintható maradna, majd magától visszaugrana.
         self.repeat_check.state(["!disabled"] if can_repeat else ["disabled"])
@@ -979,23 +1000,22 @@ class ActionDialog(tk.Toplevel):
 
     def _update_preview(self):
         action = self._build_action()
-        hint = ""
-        if self.type_var.get() == ACT_KEY and self.focus_get() is self.capture:
-            live = "+".join(name for bit, name in MODIFIERS if bit in self._pressed_mods)
-            if live:
-                hint = f"   [lenyomva: {live}+…]"
-        self.preview.configure(text="Beállítás: " + action.label() + hint)
+        captured = ""
+        if action.type == ACT_KEY and action.code:
+            captured = key_label(action.modifier, action.code)
+        self.capture.configure(text=self._capture_note or captured)
+        self.preview.configure(text="Beállítás: " + action.label())
 
     def _build_action(self):
         atype = self.type_var.get()
-        hold_ms = self._hold_ms() if atype in (ACT_KEY, ACT_CONSUMER) else 0
+        hold_ms = (self._hold_ms() or 0) if atype in (ACT_KEY, ACT_CONSUMER) else 0
         # Rövid/dupla nyomásnál ismétlés csak küldési hossz mellett létezik.
         repeat = self.repeat_var.get() if (self.is_long or hold_ms) else 0
         try:
             repeat_ms = int(self.repeat_ms_var.get())
         except (tk.TclError, ValueError):
             repeat_ms = 60
-        repeat_ms = min(max(repeat_ms, 10), 2000)
+        repeat_ms = min(max(repeat_ms, 10), self.repeat_ms_max)
         if repeat:
             repeat = REPEAT_ENABLED
             if self.release_var.get():
@@ -1049,6 +1069,7 @@ class PeersDialog(tk.Toplevel):
         self.resizable(False, False)
         self.transient(master)
         self.link = link
+        self.changed = False
         self.slot_labels = []
         self.conn_frame = None
 
@@ -1156,6 +1177,7 @@ class PeersDialog(tk.Toplevel):
         except DeviceError as exc:
             self.status.configure(text=str(exc), foreground="#a03030")
             return
+        self.changed = True
         self.refresh()
 
     def _clear(self, slot):
@@ -1164,6 +1186,7 @@ class PeersDialog(tk.Toplevel):
         except DeviceError as exc:
             self.status.configure(text=str(exc), foreground="#a03030")
             return
+        self.changed = True
         self.refresh()
 
     def _close(self):
@@ -1189,9 +1212,13 @@ class App(ttk.Frame):
         self.target_vars = {}
         self.dirty = False
         self.device_synced = False
+        # Van-e az eszközön olyan, tőlünk kapott beállítás, ami csak a RAM-jában
+        # él: elalváskor és újrainduláskor elveszne.
+        self.device_unsaved = False
 
         self._build()
         self.refresh_ports()
+        refresh_key_names()
         self._load_local_defaults()
         self._refresh_all_cells()
         self.master.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -1237,9 +1264,9 @@ class App(ttk.Frame):
                    command=self.on_save_file).pack(side="right", padx=(0, 6))
 
         hint = ("Kattints egy cellára a billentyű beállításához. "
-                "A „Küldés az eszközre” csak az eszköz memóriájába tölti fel a "
-                "kiosztást; hogy újraindítás után is megmaradjon, nyomd meg a "
-                "„Mentés az eszköz memóriájába” gombot is.")
+                "A „Küldés az eszközre” azonnal érvénybe lép, de csak az eszköz "
+                "elalvásáig vagy újraindulásáig él; hogy utána is megmaradjon, "
+                "nyomd meg a „Mentés az eszköz memóriájába” gombot is.")
         ttk.Label(self, text=hint, wraplength=880, foreground="#555555").pack(
             fill="x", pady=(8, 0))
 
@@ -1299,6 +1326,9 @@ class App(ttk.Frame):
         self._refresh_targets()
 
     def edit_cell(self, mode, button, event):
+        # Közben a Windowson kiosztást válthattak.
+        if refresh_key_names():
+            self._refresh_all_cells()
         title = f"{MODE_NAMES[mode]} – Gomb {button + 1} – {EVENT_NAMES[event]}"
         dialog = ActionDialog(self.master, title, self.keymap[mode][button][event],
                               event=event)
@@ -1324,19 +1354,26 @@ class App(ttk.Frame):
         self._ports = [p.device for p in ports]
         self.port_combo["values"] = labels
         if labels:
-            # Ha van XIAO/nRF52/Adafruit jellegű port, azt válasszuk elsőként.
-            preferred = 0
-            for i, p in enumerate(ports):
-                text = f"{p.description} {p.manufacturer or ''}".lower()
-                if any(k in text for k in ("xiao", "nrf52", "seeed", "adafruit", "cdc")):
-                    preferred = i
-                    break
-            self.port_combo.current(preferred)
+            self.port_combo.current(self._likely_port(ports))
         else:
             self.port_combo.set("")
 
+    @staticmethod
+    def _likely_port(ports):
+        """A portlista azon sorszáma, ami a leginkább az eszközé lehet."""
+        for i, p in enumerate(ports):
+            if getattr(p, "vid", None) == SEEED_USB_VID:
+                return i
+        for i, p in enumerate(ports):
+            text = f"{p.description} {p.manufacturer or ''}".lower()
+            if any(k in text for k in ("xiao", "nrf52", "seeed", "adafruit", "cdc")):
+                return i
+        return 0
+
     def toggle_connection(self):
         if self.link.connected:
+            if not self._settle_device():
+                return
             self.link.close()
             self.connect_btn.configure(text="Csatlakozás")
             self._set_status("Nincs kapcsolat.", error=True)
@@ -1413,6 +1450,8 @@ class App(ttk.Frame):
         try:
             self._busy(True)
             self.device_synced = False
+            # Félbeszakadt küldés után vegyes a kiosztás: azt ne kínáljuk mentésre.
+            self.device_unsaved = False
             self.link.write_config(
                 self.keymap, self.targets,
                 progress=lambda d, t: self._set_status(
@@ -1425,6 +1464,7 @@ class App(ttk.Frame):
             self._sync_link_state()
         self.dirty = False
         self.device_synced = True
+        self.device_unsaved = True
         self._set_status("A kiosztás elküldve. Azonnal érvényes; a végleges "
                          "megőrzéshez mentsd az eszköz memóriájába.")
 
@@ -1437,16 +1477,43 @@ class App(ttk.Frame):
                 "A helyi módosításokhoz előbb válaszd a „Küldés az eszközre” gombot.\n\n"
                 "Mented az eszköz jelenlegi kiosztását és hozzárendeléseit?"):
             return
+        self._save_device()
+
+    def _save_device(self):
+        """True, ha az eszköz visszaigazolta a mentést."""
         try:
             self._busy(True)
             self.link.save_to_flash()
         except DeviceError as exc:
             messagebox.showerror("Mentési hiba", str(exc))
-            return
+            return False
         finally:
             self._busy(False)
             self._sync_link_state()
+        self.device_unsaved = False
         self._set_status("A kiosztás elmentve az eszköz memóriájába.")
+        return True
+
+    def _settle_device(self):
+        """Bontás és kilépés előtt: ne vesszen el, ami csak az eszköz RAM-jában van.
+
+        False, ha a felhasználó inkább maradna, vagy a mentés nem sikerült.
+        """
+        if not self.device_unsaved:
+            return True
+        title = "Nincs elmentve az eszközön"
+        lost = ("Az eszközre küldött beállítások nincsenek elmentve az eszköz "
+                "memóriájába: elalváskor vagy újrainduláskor elvesznek.\n\n")
+        if not self.link.connected:
+            return messagebox.askokcancel(
+                title, lost + "A mentéshez előbb csatlakozz újra. Kilépsz mentés nélkül?")
+        answer = messagebox.askyesnocancel(title, lost + "Elmented őket most?")
+        if answer:
+            return self._save_device()
+        if answer is None:
+            return False
+        self.device_unsaved = False
+        return True
 
     def on_device_defaults(self):
         if not self._require_link():
@@ -1460,6 +1527,7 @@ class App(ttk.Frame):
             self._busy(True)
             self.device_synced = False
             self.link.load_defaults()
+            self.device_unsaved = True
             self.keymap, self.targets = self.link.read_config()
         except DeviceError as exc:
             messagebox.showerror("Hiba", str(exc))
@@ -1477,8 +1545,9 @@ class App(ttk.Frame):
             return
         dialog = PeersDialog(self.master, self.link)
         self.master.wait_window(dialog)
+        self.device_unsaved = self.device_unsaved or dialog.changed
         self._sync_link_state()
-        if not self.link.connected:
+        if not self.link.connected or not dialog.changed:
             return
         self._set_status("Eszköz-hozzárendelés lezárva. A megőrzéshez mentsd "
                          "az eszköz memóriájába.")
@@ -1596,6 +1665,8 @@ class App(ttk.Frame):
                     "Kilépés",
                     "Vannak el nem mentett módosítások. Biztosan kilépsz?"):
                 return
+        if not self._settle_device():
+            return
         self.link.close()
         self.master.destroy()
 

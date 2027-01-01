@@ -26,13 +26,23 @@ magától megkeres egy alkalmasat; kézzel is megadható:
 PYTHON=/usr/bin/python3.12 tools/tests/run_all.sh
 ```
 
+Windowson a felület tesztje és a valódi leütéseket küldő teszt futtatható:
+
+```bash
+python tools/tests/gui_test.py
+python tools/tests/windows_keys_test.py
+```
+
+A második alatt ne nyúlj a géphez: a leütéseket az éppen elöl lévő ablak kapja.
+
 ## Mit futtat
 
 | Teszt | Mit vizsgál |
 |-------|-------------|
-| `firmware_test.cpp` | A teljes `.ino` a `stubs/` alatti Arduino/BLE/LittleFS utánzatok ellen: gombkezelés, ismétlés, időzített küldés, cél-eszközök, kapcsolat-vesztés, beragadt gomb, watchdog, akkumulátor-jelzés, mentés/betöltés, formátum-migráció, soros protokoll. Közel 100 tesztcsoport. |
+| `firmware_test.cpp` | A teljes `.ino` a `stubs/` alatti Arduino/BLE/LittleFS utánzatok ellen: gombkezelés, ismétlés, időzített küldés, cél-eszközök, kapcsolat-vesztés, beragadt gomb, watchdog, akkumulátor-jelzés, mentés/betöltés, formátum-migráció, soros protokoll. Több mint 100 tesztcsoport. |
 | `single_conn.cpp` | Ugyanaz a firmware `ZW_MAX_CONNECTIONS=1`-gyel fordítva – az egykapcsolatos mód is működőképes marad. |
-| `gui_test.py` | A valódi Tkinter felület felépítése és végigkattintgatása: szerkesztő ablak, billentyű-felvétel, ellenőrzések, JSON mentés/betöltés, cella-feliratok. ~190 ellenőrzés. |
+| `gui_test.py` | A valódi Tkinter felület felépítése és végigkattintgatása: szerkesztő ablak, billentyű-felvétel, ellenőrzések, JSON mentés/betöltés, cella-feliratok. A Windows billentyűzet-függvényeit utánzat helyettesíti, amerikai és magyar kiosztással. Több mint 260 ellenőrzés. |
+| `windows_keys_test.py` | Csak Windowson: a szerkesztő ablak **valódi leütéseket** kap, amerikai és magyar kiosztással. Ellenőrzi mind a 48 karakteres billentyű nevét és kódját, a numerikus billentyűket és a módosítókat (jobb Shift, AltGr). |
 | `integration_test.py` | A valódi Python `DeviceLink` a valódi firmware-kóddal beszélget: a `bridge.cpp` a lefordított firmware-t soros hídként futtatja, a program pedig ezen keresztül olvassa/írja a kiosztást. A két oldal értékellenőrzését 2500 reprodukálható esettel hasonlítja össze. |
 | `conn_test.py` | Kapcsolat-hibák: nem nyitható port, néma eszköz, régi protokoll-verzió, bontás. |
 | `proto_test.py` | A soros protokoll mezői és a `default_keymap.json` egyezése a firmware gyári kiosztásával. |
@@ -44,7 +54,9 @@ utánzata az Arduino, a Bluefruit BLE és a LittleFS API-nak:
 
 - a HID jelentések **állapotként** viselkednek (a felengedés külön esemény), és
   a küldés **el is bukhat** (`g_notifyFail`), ahogy a valódi rádiónál, ha nincs
-  szabad puffer – a könyvtár ilyenkor eldobja a jelentést,
+  szabad puffer – a könyvtár ilyenkor eldobja a jelentést; egy-egy kapcsolat
+  tartósan **el is némulhat** (`notifySilent()`), és a küldés ilyenkor a valódihoz
+  hasonlóan 100 ms-ig várakozik,
 - a `FILE_O_WRITE` nem csonkol és a fájl végére pozicionál – ahogy a valódi
   LittleFS,
 - a BLE kapcsolatok külön címmel és „bonded" állapottal rendelkeznek, a hirdetés
@@ -87,13 +99,14 @@ az USB soros időzítést – ezeket feltöltés után kézzel kell kipróbálni
 
 A **valódi board csomaggal történő fordítást** (Seeed nRF52 Boards,
 `arduino-cli`, `--warnings all`) a GitHub Actions CI végzi minden push-nál
-(`.github/workflows/ci.yml`); ugyanott fut ez a tesztkészlet is, és a
-lefordított, feltölthető `.zip` letölthető a futás eredményei közül.
+(`.github/workflows/ci.yml`); ugyanott fut ez a tesztkészlet is (a két
+windowsos teszt valódi Windowson), és a lefordított, feltölthető `.zip`
+letölthető a futás eredményei közül.
 
-A firmware jelenlegi állapota **valódi hardveren ellenőrzött**: Windows PC és
-telefon egyidejű kapcsolattal, a Siri indításával együtt. A tesztkészlet ettől
-függetlenül hasznos marad: a további módosításokat fogja meg, mielőtt az
-eszközre kerülnének.
+A firmware-nek a 2026. decemberi átnézés **előtti** állapota valódi hardveren
+ellenőrzött: Windows PC és telefon egyidejű kapcsolattal, a Siri indításával
+együtt. Az akkor módosított részeket (az újraküldött felengedést és az ébresztés
+utáni első gombnyomást) az alábbi lista 3. és 7. pontjával lehet kipróbálni.
 
 ## Hardveres ellenőrzés
 
@@ -108,7 +121,9 @@ a tényleges időzítést és a mentést. Tesztelés előtt mentsd fájlba a kio
    Gomb 4 felengedéséig változzon.
 3. Ismétlés közben kapcsold le az egyik host Bluetooth-kapcsolatát.
    A másikon a gomb elengedése állítsa le az ismétlést. Próbáld ki az
-   újracsatlakozást is.
+   újracsatlakozást is. Ismétlés közben vidd a telefont pár másodpercre a
+   hatótávolság szélére is: a PC közben is kapja meg a parancsokat, és a
+   telefonon ne maradjon beragadt billentyű.
 4. Próbálj 50, 500 és 5000 ms-os küldést. Hosszú küldésnél egy újabb
    felismert gombesemény szakítsa meg a küldést.
 5. Ellenőrizd a `BAT` választ és a fogadókon megjelenő töltöttséget.
@@ -116,3 +131,5 @@ a tényleges időzítést és a mentést. Tesztelés előtt mentsd fájlba a kio
 6. Küldj és ments egy tesztkiosztást, válts üzemmódot, majd indítsd újra
    az eszközt. Olvasd vissza a kiosztást, ellenőrizd a hozzárendeléseket és
    az üzemmódot. Próbáld ki a 15 perces alvást és a D2 gombos ébresztést.
+7. Ébreszd fel az eszközt a Gomb 2 egészen rövid megnyomásával. Az ébresztő
+   nyomás ne küldjön semmit, a csatlakozás utáni első gombnyomás viszont már igen.

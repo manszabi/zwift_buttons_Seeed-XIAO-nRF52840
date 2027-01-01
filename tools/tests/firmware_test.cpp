@@ -43,7 +43,7 @@ void saveUzemmod(const char* content);
 void connect_callback(uint16_t);
 uzemmod readStoredMode();
 void pruneLostTargets();
-void updateRepeatTap(); void updateBurst();
+void updateRepeatTap(); void updateBurst(); void updateOwedReleases();
 void cbClick(void*); void cbDoubleClick(void*);
 void cbLongStart(void*); void cbLongDuring(void*); void cbLongStop(void*);
 void attachButtonCallbacks(); void updateLeds();
@@ -108,6 +108,7 @@ static bool adcCalibrateTest() { return adcCalibrateOffset(); }
 static void resetKeyState() {
   hasKeyPressed = false; hasConsumerKeyPressed = false;
   duringLongpress = false; keyPressMillis = 0; pressedTargetCount = 0;
+  for (int i = 0; i < ZW_MAX_CONNECTIONS; i++) owedRelease[i] = 0;
   g_keyCount = g_consumerCount = g_keyReleaseCount = g_consumerReleaseCount = 0;
   for (int i = 0; i < 8; i++) g_sentTo[i] = 0;
 }
@@ -1197,6 +1198,9 @@ int main() {
           dst.repeat = src.repeat ? (ver == 2 ? ZW_REPEAT_ENABLED : src.repeat) : 0;
           dst.target = src.target; dst.repeatMs = src.repeatMs;
         }
+    // A regi SET rovid nyomasnal is eltarolta az (ott hatastalan) ismetlest.
+    old3.map[0][0][EV_CLICK].repeat = ZW_REPEAT_ENABLED;
+    old3.map[0][0][EV_DOUBLE].repeat = ZW_REPEAT_ENABLED | ZW_REPEAT_RELEASE;
     memcpy(old3.modeTarget, keymap.modeTarget, sizeof(old3.modeTarget));
     memcpy(old3.peers, keymap.peers, sizeof(old3.peers));
     old3.crc = zwCrc32((const uint8_t*)&old3, sizeof(old3) - sizeof(uint32_t));
@@ -1223,7 +1227,12 @@ int main() {
                 << (int)keymap.map[0][3][2].repeat << ")\n";
       return 1;
     }
-    assert(keymap.map[0][0][0].repeat == 0);
+    // Kuldesi hossz nelkul rovid/dupla nyomasnal ma ervenytelen az ismetles: ha
+    // atjonne, a konfiguralo program a teljes beolvasast utasitana el.
+    if (keymap.map[0][0][EV_CLICK].repeat || keymap.map[0][0][EV_DOUBLE].repeat) {
+      std::cout << "HIBA R48: ervenytelen ismetles jott at a " << ver << "-es mentesbol\n";
+      return 1;
+    }
   }
   std::cout << "-- R48 valodi 2-es es 3-as mentes is atjon az uj formatumba\n";
 
@@ -1782,6 +1791,7 @@ int main() {
   connectPeer(0, 0xA0);
   jelenlegiUzemmod = normalUzemmod;      // G4 hosszu = ismetlodo le nyil
   resetKeyState();
+  g_pinLow[4] = true; button4.idle = false;   // a Gomb 4 labat a gomb lehuzza
   longPressStart4();
   // 25 masodpercig meg rendes nyomva tartas: ismetel
   for (int i = 0; i < 800; i++) { g_millis += 30; updateRepeatTap(); longPress4(); }
@@ -1814,6 +1824,7 @@ int main() {
     return 1;
   }
   // c) felengedes utan a gomb ujra mukodik
+  g_pinLow[4] = false; button4.idle = true;
   longPressStop4();
   for (int i = 0; i < 10; i++) { g_millis += 50; loop(); }
   resetKeyState();
@@ -2659,6 +2670,157 @@ int main() {
   expect(send("SAVE"), "ERR SAVE", "sikertelen csatolas utan nincs iras");
   expect(send("LOAD"), "ERR LOAD", "sikertelen csatolas utan nincs olvasas");
   std::cout << "-- R90-91 rovid hosszu nyomas es indulasi hibak\n";
+
+  // Innentol ujra hibatlan indulassal.
+  InternalFS.beginOk = true;
+  g_fs.clear();
+  setup();
+  send("DBG 0");
+  loadDefaultKeymap();
+  send("CLEARSLOT 0"); send("CLEARSLOT 1");     // nincs fiok: mindketto mindent kap
+  connectPeer(0, 0xA0); connectPeer(1, 0xB0);
+
+  // R92) Hosszabb radios kieses: a kapcsolat el, de masodpercekig semmit nem
+  //      fogad. A zaro felengedes akkor sem veszhet el - a gepen beragadna a
+  //      billentyu, amig valaki ujra meg nem nyomja.
+  {
+    bool* silent = notifySilent();
+    const auto run = [](unsigned ms) {
+      for (unsigned long v = g_millis + ms; (long)(g_millis - v) < 0;) { g_millis += 20; loop(); }
+    };
+    // a) egyszeri leutes, 6 masodperces kieses mindket kapcsolaton
+    jelenlegiUzemmod = normalUzemmod;
+    resetKeyState();
+    click1();
+    assert(g_sentTo[0] == 1 && g_sentTo[1] == 1);
+    silent[0] = silent[1] = true;
+    run(6000);
+    assert(!hidHolding() && pressedTargetCount == 0);
+    silent[0] = silent[1] = false;
+    g_releasedTo[0] = g_releasedTo[1] = 0;
+    run(1000);
+    if (g_releasedTo[0] != 1 || g_releasedTo[1] != 1) {
+      std::cout << "HIBA R92a: a kieses utan nem pontosan egy felengedes ment ki ("
+                << g_releasedTo[0] << " es " << g_releasedTo[1] << ")\n";
+      return 1;
+    }
+
+    // b) ugyanez ismetles kozben, billentyuvel es media koddal is
+    for (uint8_t mode = 0; mode < 2; mode++) {
+      jelenlegiUzemmod = mode ? mediaVezerloUzemmod : normalUzemmod;  // G4 hosszu: ismetlodo
+      resetKeyState();
+      longPressStart4();
+      assert(repeatTapPending);            // kiment a lenyomas, a felengedes meg nem
+      silent[0] = silent[1] = true;
+      run(4000);
+      longPressStop4();
+      run(500);
+      assert(!hidHolding() && !duringLongpress && !repeatTapPending);
+      silent[0] = silent[1] = false;
+      g_releasedTo[0] = g_releasedTo[1] = 0;
+      g_keyReleaseCount = g_consumerReleaseCount = 0;
+      run(1000);
+      if (g_releasedTo[0] != 1 || g_releasedTo[1] != 1
+          || (mode ? g_consumerReleaseCount : g_keyReleaseCount) != 2) {
+        std::cout << "HIBA R92b: ismetles kozbeni kieses utan beragadt a billentyu ("
+                  << g_releasedTo[0] << " es " << g_releasedTo[1] << ")\n";
+        return 1;
+      }
+    }
+
+    // c) csak a telefon nema: a PC parancsait ez nem tarthatja fel
+    jelenlegiUzemmod = normalUzemmod;
+    resetKeyState();
+    click1();
+    silent[1] = true;
+    run(250);                              // ennyi ido alatt jar le a 100 ms-os impulzus
+    g_sentTo[0] = 0;
+    click3();
+    if (g_sentTo[0] != 1) {
+      std::cout << "HIBA R92c: a nema telefon miatt a PC sem kapja meg a parancsot\n";
+      return 1;
+    }
+    run(1000);
+    // d) a kovetkezo sikeres lenyomas a teljes allapotot kuldi, ezzel a
+    //    tartozas is rendezodott: egyetlen felengedes kovetkezik
+    silent[1] = false;
+    g_releasedTo[1] = 0;
+    click1();
+    assert(owedRelease[1] == 0);
+    run(1000);
+    assert(g_releasedTo[1] == 1);
+
+    // e) bontaskor a tartozas torlodik, az uj kapcsolat nem kap felengedest
+    click1();
+    silent[1] = true;
+    run(1000);
+    assert(owedRelease[1] == ZW_OWED_KEY);
+    disconnectPeer(1);
+    silent[1] = false;
+    connectPeer(1, 0xB0);
+    g_releasedTo[1] = 0;
+    run(1000);
+    assert(owedRelease[1] == 0 && g_releasedTo[1] == 0);
+  }
+  std::cout << "-- R92 radios kieses utan is kimegy a felengedes\n";
+
+  // R93) Ebresztes a Gomb 2-vel: a gomb az indulas vegen meg nyomva van, de
+  //      felengedik, mielott a OneButton lenyomasnak ismerne el. Esemeny ekkor
+  //      nem jon, a jeloles megsem nyelheti el az elso valodi gombnyomast.
+  disconnectPeer(0); disconnectPeer(1);
+  g_pinLow[WAKEUP_PIN] = true;
+  setup();
+  send("DBG 0");
+  connectPeer(0, 0xA0);
+  loop();
+  assert(stuckButtons == 0x02);          // amig nyomva van, a jeloles marad
+  g_pinLow[WAKEUP_PIN] = false;
+  loop();
+  resetKeyState();
+  click2();
+  if (g_keyCount != 1) {
+    std::cout << "HIBA R93: az ebresztes utani elso gombnyomas elveszett\n";
+    return 1;
+  }
+  g_millis += 200; loop();
+  // Ha a OneButton mar felismerte a lenyomast, jon esemeny is: ez az ebreszto
+  // nyomase, tehat parancs nem mehet ki ra.
+  g_pinLow[WAKEUP_PIN] = true;
+  setup();
+  send("DBG 0");
+  connectPeer(0, 0xA0);
+  button2.idle = false;
+  loop();
+  g_pinLow[WAKEUP_PIN] = false;
+  loop();
+  resetKeyState();
+  click2();
+  button2.idle = true;
+  assert(g_keyCount == 0 && stuckButtons == 0);
+  click2();
+  assert(g_keyCount == 1);
+  g_millis += 200; loop();
+  std::cout << "-- R93 ebresztes utan az elso gombnyomas is el\n";
+
+  // R94) DBG 0 mellett az eszkoz keretlenul semmit nem ir a soros portra: az
+  //      USB CDC write() nyitott, de nem olvasott portnal megallna.
+  jelenlegiUzemmod = normalUzemmod;
+  loop();
+  Serial.tx.clear();
+  g_pendingCb = doubleclick4;            // a loop()-on belul valt uzemmodot
+  loop();
+  assert(jelenlegiUzemmod == versenyEdzesUzemmod && readStoredMode() == versenyEdzesUzemmod);
+  if (!Serial.tx.empty()) {
+    std::cout << "HIBA R94: DBG 0 mellett is ir a portra: " << Serial.tx << "\n";
+    return 1;
+  }
+  send("DBG 1");
+  Serial.tx.clear();
+  g_pendingCb = doubleclick4;
+  loop();
+  expect(Serial.tx, "Uzemmod elmentve: " CONTENTMedia, "DBG 1 mellett kiirja");
+  send("DBG 0");
+  std::cout << "-- R94 DBG 0 mellett nincs keretlen soros kiiras\n";
 
   std::cout << "\nMINDEN TESZT SIKERES\n";
   return 0;

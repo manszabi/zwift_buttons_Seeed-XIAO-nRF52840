@@ -169,8 +169,8 @@ csomagot, majd elindítja a programot.
 
 ```bash
 cd tools
-pip install -r requirements.txt
-python zwift_config_gui.py
+pip install -r requirements.txt      # Debian / Ubuntu: sudo apt install python3-tk python3-serial
+python3 zwift_config_gui.py
 ```
 
 1. Csatlakoztasd az eszközt USB-n, válaszd ki a soros portot, **Csatlakozás**.
@@ -185,7 +185,8 @@ python zwift_config_gui.py
      (50–5000 ms) és milyen ismétléssel,
    - **hosszú nyomásnál**: az ismétlés üteme és módja.
 3. **Küldés az eszközre** – azonnal érvénybe lép.
-4. **Mentés az eszköz memóriájába** – hogy újraindítás után is megmaradjon.
+4. **Mentés az eszköz memóriájába** – hogy elalvás és újraindítás után is
+   megmaradjon.
 
 A kiosztás JSON fájlba is menthető és onnan visszatölthető, illetve bármikor
 visszaállítható a gyári alapértelmezés.

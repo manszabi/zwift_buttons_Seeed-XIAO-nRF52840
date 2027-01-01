@@ -43,20 +43,27 @@ pip install -r requirements.txt
 python zwift_config_gui.py
 ```
 
-Szükséges: **Python 3.7+**, `tkinter` (Windows/macOS telepítőben benne van,
-Linuxon `sudo apt install python3-tk`), és a `pyserial` csomag.
+Szükséges: **Python 3.7+**, `tkinter` (Windows/macOS telepítőben benne van) és a
+`pyserial` csomag. Debian / Ubuntu alatt a kettő a rendszer csomagjaiból is
+feltehető (az újabb kiadások a `pip install`-t a rendszer Pythonjánál
+visszautasítják):
+
+```bash
+sudo apt install python3-tk python3-serial
+```
 
 ## Használat
 
 1. Csatlakoztasd az eszközt USB-n, és indítsd el a programot.
 2. Válaszd ki a soros portot (Windows: `COM3`…, Linux: `/dev/ttyACM0`,
-   macOS: `/dev/cu.usbmodem…`), majd **Csatlakozás**.
+   macOS: `/dev/cu.usbmodem…`), majd **Csatlakozás**. Ha több port van, a program
+   az eszközét választja ki előre: az USB gyártó-azonosítójáról ismeri fel.
 3. A program felajánlja az eszközön lévő kiosztás beolvasását.
 4. Kattints bármelyik cellára a táblázatban → megnyílik a szerkesztő ablak:
    - **Billentyű / billentyű-kombináció** – kattints a fehér mezőbe, és
      egyszerűen **nyomd le a kívánt kombinációt** (pl. `Ctrl+Shift+F9`).
      A módosítók külön pipákkal is állíthatók, a billentyű listából is
-     választható.
+     választható (lásd *Magyar billentyűzet* lentebb).
    - **Média billentyű** – play/pause, hangerő, szám váltás, hangasszisztens
      (lásd a *Hangasszisztens* fejezetet) stb.
    - **Üzemmód váltás** – a következő üzemmódra léptet.
@@ -66,12 +73,13 @@ Linuxon `sudo apt install python3-tk`), és a `pyserial` csomag.
      (lásd lentebb).
    - **Hosszú nyomásnál** beállítható az **ismétlés**, annak sebessége (ms), és
      hogy **külön leütésekként** menjen-e.
-   - Az ablak alján a cella **cél eszköze** is megadható – alapból az
+   - Az ablak jobb oldalán a cella **cél eszköze** is megadható – alapból az
      üzemmódnál beállított célpontot örökli (lásd *Egyedi cél gombonként*).
 5. Minden üzemmód fülén felül állítható a **cél eszköz**: csak a Windows PC,
    csak a telefon, vagy mindkettő.
 6. **Küldés az eszközre** – a kiosztás azonnal érvénybe lép.
-7. **Mentés az eszköz memóriájába** – hogy újraindítás után is megmaradjon.
+7. **Mentés az eszköz memóriájába** – hogy elalvás és újraindítás után is
+   megmaradjon.
 
 A kiosztás **JSON fájlba** is menthető és onnan visszatölthető
 (*Mentés fájlba… / Megnyitás fájlból…*). A régebbi programmal mentett fájlok is
@@ -81,6 +89,11 @@ betölthetők – az átalakításról a program tájékoztat, lásd a
 A **Mentés az eszköz memóriájába** az eszközön éppen élő kiosztást és a BLE
 hozzárendeléseket menti. Ha a képernyőn más lehet a kiosztás, a program
 megerősítést kér. A fájlba mentés önmagában nem küldi át a módosításokat.
+
+Ami csak el lett küldve, de mentve nem, az az eszköz elalvásakor vagy
+újraindulásakor elvész. Ezért a program **bontáskor és kilépéskor rákérdez**, ha
+ilyen kiosztás vagy hozzárendelés van az eszközön, és azonnal el is menti, ha
+kéred.
 
 A program a JSON-fájl cseréje előtt egy ideiglenes fájlba ír. Beolvasáskor
 mind a 45 cellát ellenőrzi. Hibás vagy hiányos fájl esetén megmarad az
@@ -109,6 +122,26 @@ nem csúszhatnak szét észrevétlenül.
 > „Win” pipával érdemes beállítani a felvétel helyett. Ugyanez igaz az
 > `Alt+Tab`-ra.
 
+### Magyar billentyűzet
+
+Az eszköz nem betűt küld, hanem azt, hogy **hányadik helyen lévő** billentyűt
+„nyomta le”. Hogy abból `z` vagy `y` lesz, azt a fogadó gép kiosztása dönti el.
+A program ezért felvételkor a billentyű **helyét** jegyzi meg: amit a saját
+billentyűzeteden megnyomsz, azt fogja az eszköz is „megnyomni” egy ugyanolyan
+kiosztású gépen. Így az ékezetes betűk, a `0` és az `Í` is felvehetők, és a
+numerikus billentyűk is külön számítanak a felső számsortól.
+
+| | Milyen neveket látsz a listában és a cellákon |
+|---|---|
+| **Windows** | Ami a te billentyűiden áll (a Windowsban éppen beállított kiosztás szerint) |
+| **Linux, macOS** | Az amerikai billentyűzet feliratait. Magyar billentyűzeten a `Z` megnyomása után `Y` látszik – ez így helyes, mert ugyanaz a billentyű |
+
+macOS-en a program továbbra is a karaktert figyeli: nem amerikai kiosztásnál a
+`Z`, az `Y`, a `0` és az ékezetes betűk helyett válassz a listából.
+
+Ha a telefon kiosztása más, mint a PC-é, ugyanaz a parancs ott más betűt adhat. A
+nyilakat, a funkció- és a média billentyűket ez nem érinti.
+
 ### A cellák felirata a főképernyőn
 
 A táblázat celláin csak a lényeg látszik, ebben a sorrendben:
@@ -133,7 +166,8 @@ szándékosan csak a szerkesztő ablakban jelennek meg. Az üzemmódváltás és
 |------|--------|
 | `zwift_config.bat` | Windows indító parancsfájl (függőség-ellenőrzéssel és -telepítéssel) |
 | `zwift_config_gui.py` | A konfiguráló program (ablakos felület + soros kommunikáció) |
-| `hid_tables.py` | HID billentyűkódok, média usage-ek, Tkinter keysym → HID leképezés |
+| `hid_tables.py` | HID billentyűkódok, média usage-ek, billentyű → HID leképezések |
+| `keyboard_layout.py` | Melyik billentyűt nyomtad le, és mi van ráírva (helyi kiosztás, módosítók) |
 | `default_keymap.json` | A firmware gyári kiosztása |
 | `requirements.txt` | Python függőségek |
 | `tests/` | Hardver nélkül futtatható tesztkészlet – lásd [`tests/README.md`](tests/README.md) |
@@ -160,7 +194,7 @@ esetén az eszköz elutasítja a parancsot. A beolvasáshoz a program mind a
 | `LOAD` | `OK LOADED` / `ERR LOAD` | Visszatöltés a flash memóriából |
 | `DEFAULTS` | `OK DEFAULTS` | Gyári kiosztás betöltése (mentés nélkül) |
 | `MODE [n]` | `OK MODE <n>` | Aktuális üzemmód lekérdezése / beállítása |
-| `DBG <0\|1>` | `OK DBG <n>` | A gombok debug kiírásainak ki/be kapcsolása |
+| `DBG <0\|1>` | `OK DBG <n>` | A debug kiírások ki/be kapcsolása. Kikapcsolva az eszköz csak a parancsokra válaszol, magától nem ír a portra. Újraindulás után ismét be van kapcsolva |
 | `BAT` | `OK BAT RAW=<n> MV=<n> PCT=<n> BAS=<0\|1> SENT=<n> CONN=<n> CHG=<0\|1> CAL=<0\|1>` | Az akkumulátor-mérés és -jelentés állapota (lásd lent) |
 
 A `MAP` / `SET` mezői:
@@ -262,7 +296,9 @@ Ugyanez a mechanizmus védi az **üzemmód** mentését is.
 méretükből, átveszi a tartalmat, és a hiányzó küldési hosszt 0-nak veszi – azaz
 a korábbi működés marad. A 2-es mentésnél az ismétlődő bejegyzések a „külön
 leütések" módra is átállnak, mert abban a formátumban az ismétlés még végig
-lenyomva tartotta a billentyűt.
+lenyomva tartotta a billentyűt. Rövid és dupla nyomásnál az ismétlés
+beállítását a firmware elhagyja: ott régen sem volt hatása, ma pedig küldési
+hossz nélkül érvénytelen.
 
 **Régi kiosztás-fájl:** ugyanez a JSON-nál is megtörténik, de ott **nem néma** –
 a program kiírja, hány bejegyzést alakított át. Erre azért van szükség, mert a
@@ -371,7 +407,8 @@ után is jó marad a hozzárendelés.
 
 Minden cella – **mind a 3 üzemmód, mind az 5 gomb, mind a 3 esemény** (rövid /
 dupla / hosszú nyomás), összesen 45 – kaphat saját célt, ami felülírja az
-üzemmódét. A művelet szerkesztő ablakában alul van a **Cél eszköz** választó:
+üzemmódét. A művelet szerkesztő ablakában jobb oldalt van a **Cél eszköz**
+választó:
 
 | Választás | Jelentés |
 |-----------|----------|
@@ -470,8 +507,8 @@ Gomb 4 mar indulaskor nyomva - figyelmen kivul hagyom, amig fel nem engedik
 ```
 
 A gomb az első tényleges felengedés után azonnal újra használható. (Ha csak
-azért tartottad nyomva, mert épp bedugtad az USB-t, semmit nem veszítesz:
-engedd el, és onnantól normálisan működik.)
+azért tartottad nyomva, mert épp bedugtad az USB-t vagy felébresztetted az
+eszközt, semmit nem veszítesz: engedd el, és a következő nyomás már számít.)
 
 #### Ha az ébresztő gomb (Gomb 2) ragad be
 
@@ -556,8 +593,9 @@ bármelyik soros parancs** nullázza. Mérve:
 | Beragadt gomb | igen: a beragadás felismerése (30 mp) után indul a 15 perces számláló |
 | Az **ébresztő gomb** (Gomb 2) nyomva | nem – szándékosan, mert az elalvás azonnali újraindulást okozna |
 
-> Az USB-ről táplált eszköz is elalszik 15 perc tétlenség után, és ilyenkor a
-> BLE kapcsolat is megszűnik. Egy gombnyomás felébreszti.
+> Az USB-ről táplált eszköz is elalszik 15 perc tétlenség után. Ilyenkor a BLE
+> és a soros kapcsolat is megszűnik, és **elvész az elküldött, de el nem mentett
+> kiosztás**. A **Gomb 2** felébreszti; a többi gomb nem.
 
 ### Ha egy parancs küldése nem sikerül
 
@@ -569,8 +607,11 @@ Ezért a firmware maga ellenőrzi a küldést:
 |--------------|-------------|
 | Az **első lenyomás** | Csak azok a célpontok kerülnek a felengedési listára, amelyeknél a BLE könyvtár elfogadta a lenyomást. |
 | **Ismétlés** nyomva tartás közben | A korábbi lenyomás továbbra is érvényes. Mindkét eredeti célpont kap felengedést akkor is, ha az ismétlés csak az egyiknél sikerült. |
-| A **felengedés** | **Újrapróbálja** minden főciklus-körben, amíg sikerül. Ez a fontos irány: egy elveszett felengedés a számítógépnél beragadt billentyű lenne. |
-| Tartós küldési hiba | Kb. 20 próbálkozás után feladja és tiszta állapotba áll, hogy egy néma kapcsolat ne bénítsa meg az eszközt (a bontást a kapcsolatfigyelés amúgy is észreveszi). |
+| A **felengedés** | Feljegyzi, melyik eszköz nem kapta meg, és negyed másodpercenként **újraküldi, amíg sikerül** vagy a kapcsolat meg nem szűnik (bontáskor a számítógép magától elenged mindent). Ez a fontos irány: egy elveszett felengedés a számítógépnél beragadt billentyű lenne. |
+| Az ismétlések **közti** felengedés | Kb. 20 próbálkozás után az ismétlés leáll; a záró felengedés a fenti módon megy ki. |
+
+Amíg az egyik eszköz nem fogad semmit (például a telefon épp kiért a
+hatótávolságból), a másik továbbra is megkapja a parancsokat.
 
 Ha a kapcsolat még a parancs kiküldése **előtt** szakad meg, semmi nem megy ki
 és semmi nem marad nyilvántartva; a nézetváltás számlálója sem lép, tehát a
