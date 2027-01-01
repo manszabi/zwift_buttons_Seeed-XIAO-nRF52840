@@ -33,7 +33,7 @@ bool writeFileAtomic(const char*, const char*, const void*, size_t);
 void connect_callback(uint16_t);
 uzemmod readStoredMode();
 void pruneLostTargets();
-void updateRepeatTap(); void updateBurst();
+void updateRepeatTap(); void updateBurst(); void updateOwedReleases();
 void cbClick(void*); void cbDoubleClick(void*);
 void cbLongStart(void*); void cbLongDuring(void*); void cbLongStop(void*);
 void attachButtonCallbacks(); void updateLeds(); void releasePressedKeys(bool,bool);

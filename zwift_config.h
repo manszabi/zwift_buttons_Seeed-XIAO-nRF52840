@@ -85,6 +85,12 @@
 // azért van, hogy ne kelljen megvárnia a következő percenkénti frissítést.)
 #define ZW_BATTERY_ANNOUNCE_MS 6000
 
+// Ha egy felengedés nem ment ki (a rádiónak nem volt szabad küldési puffere, mert
+// a túloldal átmenetileg nem válaszol), ennyi időnként küldjük újra, amíg sikerül
+// vagy a kapcsolat megszűnik. Az első ismétlés azonnal, a következő főciklus-
+// körben megy; ez a ritkítás a tartósan néma kapcsolatnak szól.
+#define ZW_RELEASE_RETRY_MS 250
+
 // Ha egy gombot ennél tovább tartanak nyomva, az szinte biztosan fizikai
 // beragadás: a leghosszabb értelmes tartás (hangerő, Alt+Tab ablakváltás)
 // nagyságrendekkel rövidebb. A firmware ilyenkor figyelmen kívül hagyja a

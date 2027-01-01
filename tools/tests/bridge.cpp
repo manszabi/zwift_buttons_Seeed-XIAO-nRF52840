@@ -32,7 +32,7 @@ void setup(); void loop(); bool writeFileAtomic(const char*, const char*, const 
 void saveUzemmod(const char*); void connect_callback(uint16_t);
 uzemmod readStoredMode();
 void pruneLostTargets();
-void updateRepeatTap(); void updateBurst();
+void updateRepeatTap(); void updateBurst(); void updateOwedReleases();
 void cbClick(void*); void cbDoubleClick(void*);
 void cbLongStart(void*); void cbLongDuring(void*); void cbLongStop(void*);
 void attachButtonCallbacks(); void updateLeds();

@@ -89,6 +89,15 @@ inline bool notifyOk() {
   if (g_notifyFail > 0) { g_notifyFail--; return false; }
   return true;
 }
+// Nema kapcsolat: el, de nem fogad jelentest (pl. a telefon kiert a
+// hatotavolsagbol, de a kapcsolat meg nem bomlott fel). A valodi konyvtar
+// ilyenkor minden kuldesnel 100 ms-ig var szabad pufferre
+// (BLE_GENERIC_TIMEOUT), es csak utana ad hibat.
+inline bool* notifySilent() { static bool silent[8] = {}; return silent; }
+inline bool notifyOk(uint16_t conn_hdl) {
+  if (conn_hdl < 8 && notifySilent()[conn_hdl]) { g_millis += 100; return false; }
+  return notifyOk();
+}
 
 struct BLEHidAdafruit {
   uint32_t beginError = 0;
@@ -101,7 +110,7 @@ struct BLEHidAdafruit {
     return true;
   }
   bool keyboardReport(uint16_t conn_hdl, uint8_t mod, uint8_t* keys) {
-    if (!notifyOk()) return false;
+    if (!notifyOk(conn_hdl)) return false;
     g_lastKey = {mod, keys[0], false, 0}; g_lastModifier = mod;
     g_lastConnHdl = (int)conn_hdl;
     // Az ures billentyu (mod nelkul vagy modositoval) nem uj leutes, hanem
@@ -112,7 +121,7 @@ struct BLEHidAdafruit {
   }
   bool keyRelease() { if (!notifyOk()) return false;
     g_keyReleaseCount++; g_lastConnHdl = -1; g_lastModifier = 0; return true; }
-  bool keyRelease(uint16_t conn_hdl) { if (!notifyOk()) return false;
+  bool keyRelease(uint16_t conn_hdl) { if (!notifyOk(conn_hdl)) return false;
     g_keyReleaseCount++; g_releasedTo[conn_hdl]++; g_lastConnHdl = (int)conn_hdl;
     g_lastModifier = 0; return true; }
   bool consumerKeyPress(uint16_t usage) {
@@ -121,14 +130,14 @@ struct BLEHidAdafruit {
     return true;
   }
   bool consumerKeyPress(uint16_t conn_hdl, uint16_t usage) {
-    if (!notifyOk()) return false;
+    if (!notifyOk(conn_hdl)) return false;
     g_lastKey = {0, 0, true, usage}; g_consumerCount++; g_lastConnHdl = (int)conn_hdl;
     g_sentTo[conn_hdl]++;
     return true;
   }
   bool consumerKeyRelease() { if (!notifyOk()) return false;
     g_consumerReleaseCount++; g_lastConnHdl = -1; return true; }
-  bool consumerKeyRelease(uint16_t conn_hdl) { if (!notifyOk()) return false;
+  bool consumerKeyRelease(uint16_t conn_hdl) { if (!notifyOk(conn_hdl)) return false;
     g_consumerReleaseCount++; g_releasedTo[conn_hdl]++; g_lastConnHdl = (int)conn_hdl;
     return true; }
 };

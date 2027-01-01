@@ -16,5 +16,10 @@ class OneButton {
   void attachLongPressStart(pcbfn f, void* p) { lstart = f; lstartP = p; }
   void attachLongPressStop(pcbfn f, void* p) { lstop = f; lstopP = p; }
   void attachDuringLongPress(pcbfn f, void* p) { lduring = f; lduringP = p; }
+  // A valodi konyvtarban: az allapotgep alaphelyzetben van-e, azaz nem tart
+  // felismert lenyomasnal. Az esemenyeket a teszt kozvetlenul hivja, ezert ezt
+  // is neki kell atallitania ott, ahol szamit.
+  bool idle = true;
+  bool isIdle() const { return idle; }
   void tick() { if (g_pendingCb) { cbfn f = g_pendingCb; g_pendingCb = nullptr; f(); } }
 };
